@@ -143,13 +143,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'generate_music_versions',
-      description: 'Generate 3 royalty-free background music bed versions (ambient, upbeat, cinematic) locally in workspace/assets/ so the user can preview and pick.',
+      description: 'Fetch real royalty-free instrumental BGM tracks matching a mood/language (e.g. "emotional kannada flute instrumental") into workspace/assets/ via yt-dlp.',
       inputSchema: {
         type: 'object',
         properties: {
-          durationSec: { type: 'number', description: 'Duration in seconds (default: 15)' },
-          prefix: { type: 'string', description: 'Filename prefix (default: music)' }
-        }
+          query: { type: 'string', description: 'Music mood & language (e.g. "emotional kannada flute bgm instrumental no copyright")' },
+          durationSec: { type: 'number', description: 'Target duration in seconds (default: 60)' },
+          filename: { type: 'string', description: 'Optional output filename (default: bgm.mp3)' }
+        },
+        required: ['query']
       }
     },
     {
@@ -194,6 +196,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           filePath: { type: 'string', description: 'Relative path (e.g. workspace/assets/ref.mp4)' },
           maxFrames: { type: 'number', description: 'Max frames to extract (default: 6, max: 8 for token efficiency)' }
+        },
+        required: ['filePath']
+      }
+    },
+    {
+      name: 'transcribe_audio',
+      description: 'Transcribe speech from any uploaded/YouTube video or audio file with exact word-level timestamps (supports Kannada kn, Hindi hi, Tamil ta, Telugu te, English en, or auto). Use this to find exact filler ("aa/um") timestamps and sync captions.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Relative path (e.g. workspace/assets/a.mp4)' },
+          language: { type: 'string', description: 'Optional ISO code (kn, hi, ta, te, en, or auto)' }
         },
         required: ['filePath']
       }
@@ -337,25 +351,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
     } else if (name === 'generate_music_versions') {
       await fs.mkdir(ASSETS_DIR, { recursive: true });
-      const dur = Math.max(3, Math.min(60, Number(args.durationSec || 15)));
-      const prefix = (args.prefix || 'music').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const presets = [
-        { tag: 'ambient', expr: '0.18*sin(2*PI*220*t)+0.12*sin(2*PI*277.18*t)+0.10*sin(2*PI*329.63*t)' },
-        { tag: 'upbeat', expr: '0.16*sin(2*PI*330*t)*(0.5+0.5*sin(2*PI*2*t))+0.12*sin(2*PI*440*t)*(0.5+0.5*sin(2*PI*4*t))' },
-        { tag: 'cinematic', expr: '0.22*sin(2*PI*110*t)+0.14*sin(2*PI*164.81*t)+0.08*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.5*t))' }
-      ];
-      const files = [];
-      for (const p of presets) {
-        const fname = `${prefix}_${p.tag}.mp3`;
-        const outPath = path.join(ASSETS_DIR, fname);
-        await execFileAsync('ffmpeg', [
-          '-y', '-f', 'lavfi', '-i', `aevalsrc=${p.expr}:d=${dur}`,
-          '-af', `afade=t=in:d=1,afade=t=out:st=${Math.max(0, dur - 1.5)}:d=1.5`,
-          '-c:a', 'libmp3lame', '-b:a', '128k', outPath
-        ], { cwd: PROJECT_ROOT, timeout: 60000 });
-        files.push(`./assets/${fname}`);
-      }
-      result = { ok: true, versions: files, note: 'User can preview all 3 music beds in the Files tab.' };
+      const query = String(args.query || 'emotional cinematic instrumental bgm no copyright').trim();
+      const dur = Math.max(5, Math.min(180, Number(args.durationSec || 60)));
+      const slug = query.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24);
+      const fname = (args.filename || `bgm_${slug}.mp3`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const outPath = path.join(ASSETS_DIR, fname.endsWith('.mp3') ? fname : `${fname}.mp3`);
+      const rawTpl = path.join(ASSETS_DIR, `_raw_bgm_${slug}.%(ext)s`);
+      await execFileAsync(YTDLP_BIN, [
+        '-x', '--audio-format', 'mp3', '--max-filesize', '25M',
+        '-o', rawTpl, `ytsearch1:${query} instrumental no copyright`
+      ], { cwd: PROJECT_ROOT, timeout: 90000 });
+      const rawMp3 = path.join(ASSETS_DIR, `_raw_bgm_${slug}.mp3`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', rawMp3, '-t', String(dur),
+        '-af', `afade=t=in:d=1.2,afade=t=out:st=${Math.max(0, dur - 2)}:d=2`,
+        '-c:a', 'libmp3lame', '-b:a', '160k', outPath
+      ], { cwd: PROJECT_ROOT, timeout: 60000 });
+      await fs.rm(rawMp3, { force: true }).catch(() => {});
+      result = { ok: true, bgm: `./assets/${path.basename(outPath)}`, query };
     } else if (name === 'download_youtube') {
       await fs.mkdir(ASSETS_DIR, { recursive: true });
       const stamp = Date.now().toString(36).slice(-4);
@@ -421,6 +434,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const all = await fs.readdir(framesDir);
       const extracted = all.filter((f) => f.startsWith(`f_${stamp}_`)).map((f) => `./assets/frames/${f}`);
       result = { ok: true, durationSec: Number(dur.toFixed(2)), frames: extracted };
+    } else if (name === 'transcribe_audio') {
+      const target = path.resolve(PROJECT_ROOT, args.filePath);
+      const script = path.join(STUDIO_ROOT, 'engine', 'transcribe.py');
+      const { stdout } = await execFileAsync(
+        'python',
+        [script, target, args.language || 'auto'],
+        { cwd: PROJECT_ROOT, timeout: 180000, maxBuffer: 10 * 1024 * 1024 }
+      );
+      result = JSON.parse(stdout);
     } else if (name === 'analyze_audio') {
       const target = path.resolve(PROJECT_ROOT, args.filePath);
       const { stdout: probeOut } = await execFileAsync(

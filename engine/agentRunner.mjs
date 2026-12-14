@@ -222,7 +222,10 @@ export function streamAgentCli({
 
     child.on('error', (err) => finish(err));
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
+      if (signal === 'SIGTERM' || signal === 'SIGKILL' || code === null) {
+        return finish(null);
+      }
       if (code !== 0 && !fullText.trim()) {
         return finish(new Error(errText.trim() || `${engine} exited with code ${code}`));
       }

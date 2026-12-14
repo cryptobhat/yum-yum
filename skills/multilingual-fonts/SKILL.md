@@ -11,7 +11,7 @@ Never pick random or default serif/system fonts. Match the script language to it
 - **Hindi / Marathi / Sanskrit (Devanagari)**: `'Noto Sans Devanagari', sans-serif` (Editorial/Display: `'Tiro Devanagari Hindi', serif` or `'Khand', sans-serif` for bold reels)
 - **Tamil**: `'Noto Sans Tamil', 'Hind Madurai', sans-serif`
 - **Telugu**: `'Noto Sans Telugu', 'Ramabhadra', sans-serif`
-- **Kannada**: `'Noto Sans Kannada', 'Baloo Tamma 2', sans-serif`
+- **Kannada (Reels / Expressive)**: `'Baloo Tamma 2', 'Anek Kannada', sans-serif` (use weight `800`, crisp dark outline `-webkit-text-stroke: 2px rgba(0,0,0,0.85)` + warm soft shadow — NEVER thin `Noto Sans Kannada` for reels!)
 - **Malayalam**: `'Noto Sans Malayalam', 'Manjari', sans-serif`
 - **Bengali / Assamese**: `'Noto Sans Bengali', 'Hind Siliguri', sans-serif`
 - **Gujarati**: `'Noto Sans Gujarati', 'Hind Vadodara', sans-serif`
