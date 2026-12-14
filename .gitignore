@@ -1,0 +1,10 @@
+node_modules/
+web/node_modules/
+.env
+.chrome-profile/
+projects/
+output/
+workspace/assets/
+tools/*.exe
+*.log
+.DS_Store

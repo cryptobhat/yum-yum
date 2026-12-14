@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "creative-studio": {
+      "command": "node",
+      "args": ["C:/Users/nagar/gemini-video-studio/engine/mcp/creative.mjs"],
+      "env": {
+        "CHROME_CDP_URL": "http://127.0.0.1:9222"
+      }
+    }
+  }
+}
