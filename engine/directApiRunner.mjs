@@ -237,7 +237,7 @@ export async function runDirectApi({
           await fs.mkdir(outputDir, { recursive: true });
           const outPath = path.join(outputDir, 'video.mp4');
           const hfBin = path.join(studioRoot, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
-          await execFileAsync(process.execPath, [hfBin, 'render', htmlPath, '--output', outPath], {
+          await execFileAsync(process.execPath, [hfBin, 'render', path.join(projectDir, 'workspace'), '--output', outPath], {
             cwd: studioRoot,
             timeout: 180000
           });

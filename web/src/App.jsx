@@ -26,6 +26,16 @@ const ENGINES = [
   ['gemini-web', 'Gemini Web (Chrome)']
 ];
 
+const YUM_LOADERS = [
+  'Adding recipes...',
+  'Steaming the bun...',
+  'Simmering the cuts...',
+  'Sprinkling captions...',
+  'Seasoning the audio mix...',
+  'Plating your frames...',
+  'Taste-testing the beat...'
+];
+
 const TOOL_LABELS = {
   run_command: 'Processing media',
   write_to_file: 'Building video scene',
@@ -72,11 +82,13 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [aspectRatio, setAspectRatio] = useState('16:9');
   const [previewReady, setPreviewReady] = useState(false);
+  const [previewLoaded, setPreviewLoaded] = useState(false);
   const [previewKey, setPreviewKey] = useState(0);
   const [jobTab, setJobTab] = useState('preview');
   const [chatInput, setChatInput] = useState('');
   const [busyJobs, setBusyJobs] = useState({});
   const [rendering, setRendering] = useState(false);
+  const [loaderIdx, setLoaderIdx] = useState(0);
 
   // Frame scrubber + tap-on-frame comment state
   const [isPlaying, setIsPlaying] = useState(true);
@@ -113,6 +125,12 @@ export default function App() {
     const id = setInterval(refreshStatus, 10000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!isCurrentBusy && !rendering) return;
+    const id = setInterval(() => setLoaderIdx((i) => (i + 1) % YUM_LOADERS.length), 2400);
+    return () => clearInterval(id);
+  }, [isCurrentBusy, rendering]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -356,8 +374,16 @@ export default function App() {
     <div className="app-shell">
       <aside className="ax-sidebar">
         <div className="ax-brand">
-          <span className="ax-brand-dot" />
-          <span>STUDIO</span>
+          <svg width="26" height="26" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <ellipse cx="18" cy="21" rx="14" ry="11.5" fill="#fff7ed" stroke="#f97316" strokeWidth="2" />
+            <path d="M13 11.5C14.5 9.2 16.5 8.5 18 8.5C19.5 8.5 21.5 9.2 23 11.5" stroke="#f97316" strokeWidth="2" strokeLinecap="round" />
+            <circle cx="13" cy="20" r="1.8" fill="#18181b" />
+            <circle cx="23" cy="20" r="1.8" fill="#18181b" />
+            <ellipse cx="9.8" cy="22.5" rx="2.2" ry="1.2" fill="#fb923c" opacity="0.65" />
+            <ellipse cx="26.2" cy="22.5" rx="2.2" ry="1.2" fill="#fb923c" opacity="0.65" />
+            <path d="M15.2 23.2C16.2 24.8 19.8 24.8 20.8 23.2" stroke="#18181b" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
+          <span>YumYum</span>
         </div>
         {[
           ['home', 'Home'],
@@ -417,8 +443,12 @@ export default function App() {
               )}
               <div className="ax-row">
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button className="ax-btn" onClick={() => homeFileRef.current.click()}>+ Attach Media</button>
-                  <input ref={homeFileRef} type="file" hidden multiple accept="video/*,image/*,audio/*" onChange={(e) => { setHomeFiles((f) => [...f, ...Array.from(e.target.files)]); e.target.value = ''; }} />
+                  <button className="ax-btn" type="button" onClick={() => homeFileRef.current?.click()}>+ Attach Media</button>
+                  <input ref={homeFileRef} type="file" hidden multiple onChange={(e) => {
+                    const picked = Array.from(e.target.files || []);
+                    e.target.value = '';
+                    if (picked.length) setHomeFiles((f) => [...f, ...picked]);
+                  }} />
                   <select className="ax-select" value={engine} onChange={(e) => setEngine(e.target.value)}>
                     {ENGINES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                   </select>
@@ -619,7 +649,12 @@ export default function App() {
                         </div>
                       )}
                       <div className="ax-msg-body">
-                        {m.text || (isCurrentBusy && idx === messages.length - 1 ? 'Working on your video...' : '')}
+                        {m.text || (isCurrentBusy && idx === messages.length - 1 ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, color: 'var(--accent)', fontWeight: 500 }}>
+                            <span className="ax-brand-dot" />
+                            {YUM_LOADERS[loaderIdx]}
+                          </span>
+                        ) : '')}
                       </div>
                     </div>
                   ))}
@@ -656,8 +691,12 @@ export default function App() {
                     />
                     <div className="ax-row">
                       <div>
-                        <button className="ax-btn" style={{ padding: '4px 9px', fontSize: 11.5 }} onClick={() => chatFileRef.current.click()}>+ Attach Media</button>
-                        <input ref={chatFileRef} type="file" hidden multiple accept="video/*,image/*,audio/*" onChange={(e) => { uploadToJob(e.target.files); e.target.value = ''; }} />
+                        <button className="ax-btn" type="button" style={{ padding: '4px 9px', fontSize: 11.5 }} onClick={() => chatFileRef.current?.click()}>+ Attach Media</button>
+                        <input ref={chatFileRef} type="file" hidden multiple onChange={(e) => {
+                          const picked = Array.from(e.target.files || []);
+                          e.target.value = '';
+                          if (picked.length) uploadToJob(picked);
+                        }} />
                       </div>
                       <div style={{ display: 'flex', gap: 6 }}>
                         {isCurrentBusy && (
@@ -720,14 +759,35 @@ export default function App() {
                           >
                             <iframe
                               ref={iframeRef}
-                              key={previewKey}
                               src={`/projects/${activeJob.id}/workspace/index.html?t=${previewKey}`}
-                              style={{ pointerEvents: commentMode ? 'none' : 'auto' }}
+                              style={{
+                                pointerEvents: commentMode ? 'none' : 'auto',
+                                opacity: previewLoaded ? 1 : 0,
+                                transition: 'opacity 0.15s ease'
+                              }}
                               onLoad={() => {
                                 try {
-                                  const root = iframeRef.current?.contentDocument?.querySelector('[data-duration]');
-                                  if (root) setDuration(Number(root.getAttribute('data-duration')) || 5);
+                                  const vp = viewportRef.current;
+                                  const ifr = iframeRef.current;
+                                  const doc = ifr?.contentDocument;
+                                  const root = doc?.querySelector('[data-composition-id], [data-width], #root') || doc?.body;
+                                  const d = Number(root?.getAttribute?.('data-duration')) || 5;
+                                  const attrW = Number(root?.getAttribute?.('data-width')) || 0;
+                                  const attrH = Number(root?.getAttribute?.('data-height')) || 0;
+                                  const w = root?.offsetWidth || attrW || (aspectRatio === '9:16' ? 1080 : 1920);
+                                  const h = root?.offsetHeight || attrH || (aspectRatio === '9:16' ? 1920 : 1080);
+                                  setDuration(d);
+                                  if (vp && ifr) {
+                                    const rect = vp.getBoundingClientRect();
+                                    ifr.style.width = `${w}px`;
+                                    ifr.style.height = `${h}px`;
+                                    if (rect.width > 0 && rect.height > 0) {
+                                      const s = Math.min(rect.width / w, rect.height / h);
+                                      ifr.style.transform = `scale(${s})`;
+                                    }
+                                  }
                                 } catch {}
+                                setPreviewLoaded(true);
                               }}
                             />
                             {pins.map((p, idx) => (

@@ -261,10 +261,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       await fs.mkdir(OUTPUT_DIR, { recursive: true });
       const outPath = path.join(OUTPUT_DIR, safeName);
       const inputPath = path.join(WORKSPACE_DIR, 'index.html');
+      const hfFontsBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes-localize-fonts.mjs');
       const hfBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
+      await execFileAsync(process.execPath, [hfFontsBin, WORKSPACE_DIR], { cwd: STUDIO_ROOT, timeout: 30000 }).catch(() => {});
       await execFileAsync(
         process.execPath,
-        [hfBin, 'render', inputPath, '--output', outPath],
+        [hfBin, 'render', WORKSPACE_DIR, '--output', outPath],
         { cwd: STUDIO_ROOT, timeout: 180000 }
       );
       const st = await fs.stat(outPath).catch(() => ({ size: 0 }));
@@ -486,21 +488,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (args.voicePath && args.bgmPath) {
         inputs.push('-i', path.resolve(PROJECT_ROOT, args.voicePath));
         inputs.push('-stream_loop', '-1', '-i', path.resolve(PROJECT_ROOT, args.bgmPath));
-        // Split voice: one copy goes to final mix, one copy drives sidechain ducking on BGM
+        // Voice front-and-center (-12 LUFS), BGM soft (0.18) and ducked aggressively under speech
         filter = [
-          '[1:a]loudnorm=I=-14:TP=-1.5:LRA=9,asplit=2[vo_main][vo_sc]',
-          '[2:a]volume=0.45[bgm_pre]',
-          '[bgm_pre][vo_sc]sidechaincompress=threshold=0.02:ratio=8:attack=120:release=450[bgm_ducked]',
-          '[vo_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]'
+          '[1:a]loudnorm=I=-12:TP=-1.0:LRA=7,asplit=2[vo_main][vo_sc]',
+          '[2:a]volume=0.18[bgm_pre]',
+          '[bgm_pre][vo_sc]sidechaincompress=threshold=0.01:ratio=12:attack=60:release=500[bgm_ducked]',
+          '[vo_main][bgm_ducked]amix=inputs=2:duration=first:weights=1.4 0.6:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=10[aout]'
         ].join(';');
         mapAudio = '[aout]';
       } else if (args.voicePath) {
         inputs.push('-i', path.resolve(PROJECT_ROOT, args.voicePath));
-        filter = '[1:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]';
+        filter = '[1:a]loudnorm=I=-13:TP=-1.5:LRA=9[aout]';
         mapAudio = '[aout]';
       } else if (args.bgmPath) {
         inputs.push('-stream_loop', '-1', '-i', path.resolve(PROJECT_ROOT, args.bgmPath));
-        filter = '[1:a]volume=0.55,loudnorm=I=-14:TP=-1.5:LRA=11[aout]';
+        filter = '[1:a]volume=0.28,loudnorm=I=-16:TP=-1.5:LRA=11[aout]';
         mapAudio = '[aout]';
       }
 

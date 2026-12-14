@@ -8,3 +8,4 @@ workspace/assets/
 tools/*.exe
 *.log
 .DS_Store
+dist/

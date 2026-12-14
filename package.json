@@ -2,11 +2,36 @@
   "name": "gemini-video-studio",
   "version": "1.0.0",
   "type": "module",
-  "description": "Prompt-driven local video editor powered by Gemini, HyperFrames, and Chrome CDP for Google Flow",
+  "main": "electron/main.cjs",
+  "description": "Prompt-driven local video studio powered by HyperFrames, FFmpeg, MCP, and Astryx",
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
+    "desktop": "electron .",
+    "build:exe": "electron-builder --win portable",
     "render": "npx hyperframes render workspace/index.html --output output/video.mp4"
+  },
+  "build": {
+    "appId": "com.cryptobhat.yumyum",
+    "productName": "YumYum",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "engine/**/*",
+      "skills/**/*",
+      "public/**/*",
+      "workspace/index.html",
+      "package.json"
+    ],
+    "win": {
+      "icon": "electron/icon.png",
+      "target": [
+        "portable"
+      ]
+    }
   },
   "dependencies": {
     "@google/genai": "^1.0.0",
@@ -16,5 +41,9 @@
     "hyperframes": "^0.10.44",
     "multer": "^1.4.5-lts.1",
     "playwright-core": "^1.51.0"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
   }
 }

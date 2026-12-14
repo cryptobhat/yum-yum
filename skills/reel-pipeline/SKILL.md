@@ -11,7 +11,7 @@ description: Build high-retention 9:16 vertical reels/shorts using HyperFrames, 
 
 ## Pacing & Structure
 1. **0–2s Hook**: Big bold headline (72–96px), high contrast, immediate motion (scale/slide in).
-2. **2–12s Value Beats**: Switch visual state or scene every 2–3 seconds. Use highlighted kinetic captions at the lower-center.
+2. **2–12s Value Beats**: Switch visual state or scene every 2–3 seconds. Use highlighted kinetic captions at the lower-center — **STRICTLY ONE caption visible at a time** (every caption keyframe must start at `opacity: 0`, peak at `opacity: 1`, and return to `opacity: 0` before the next caption starts so captions NEVER overlap).
 3. **Final 2s CTA**: Clean end card with clear call-to-action.
 
 ## Media Integration

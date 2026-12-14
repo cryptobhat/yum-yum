@@ -84,12 +84,18 @@ await ensureProject(STUDIO_ROOT, 'default', 'Main Project');
 const app = express();
 app.use(express.json({ limit: '15mb' }));
 app.use(express.static(path.join(STUDIO_ROOT, 'public'), {
-  setHeaders: (res) => res.setHeader('Cache-Control', 'no-store')
+  setHeaders: (res, filePath) => {
+    if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+  }
 }));
 app.use('/projects', express.static(path.join(STUDIO_ROOT, 'projects')));
 
 const upload = multer({
-  limits: { fileSize: 500 * 1024 * 1024 },
+  limits: { fileSize: 2 * 1024 * 1024 * 1024 },
   storage: multer.diskStorage({
     destination: async (req, _file, cb) => {
       const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
@@ -106,18 +112,29 @@ async function renderProjectMp4(projectPaths, filename = 'video.mp4') {
   await fs.mkdir(projectPaths.outputDir, { recursive: true });
   const rawPath = path.join(projectPaths.outputDir, `_raw_${safeName}`);
   const outPath = path.join(projectPaths.outputDir, safeName);
+  const hfFontsBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes-localize-fonts.mjs');
   const hfBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
+  // Localize Google Fonts before rendering so Kannada/Hindi/Tamil/English fonts never fall back
+  await execFileAsync(process.execPath, [hfFontsBin, projectPaths.workspaceDir], { cwd: STUDIO_ROOT, timeout: 30000 }).catch(() => {});
   await execFileAsync(
     process.execPath,
-    [hfBin, 'render', projectPaths.htmlPath, '--output', rawPath],
+    [hfBin, 'render', projectPaths.workspaceDir, '--output', rawPath],
     { cwd: STUDIO_ROOT, timeout: 180000 }
   );
-  // Always re-encode to universal yuv420p + faststart so playback never breaks in any browser/phone
-  await execFileAsync(
-    'ffmpeg',
-    ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-r', '30', '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '192k', outPath],
-    { cwd: STUDIO_ROOT, timeout: 120000 }
-  );
+  // Fast remux with faststart (zero re-encode overhead when already H.264); fallback to ultrafast re-encode only if needed
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', outPath],
+      { cwd: STUDIO_ROOT, timeout: 60000 }
+    );
+  } catch {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
+      { cwd: STUDIO_ROOT, timeout: 120000 }
+    );
+  }
   await fs.rm(rawPath, { force: true }).catch(() => {});
   return { ok: true, outputUrl: `/projects/${projectPaths.id}/output/${safeName}`, outPath };
 }
