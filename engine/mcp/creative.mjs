@@ -505,11 +505,19 @@ export async function executeCreativeTool({
     try {
       await execFileAsync('ffmpeg', ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', outPath], { cwd: studioRoot, timeout: 60000 });
     } catch {
-      await execFileAsync(
-        'ffmpeg',
-        ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-        { cwd: studioRoot, timeout: 120000 }
-      );
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', rawPath, '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-pix_fmt', 'nv12', '-movflags', '+faststart', '-c:a', 'aac', outPath],
+          { cwd: studioRoot, timeout: 120000 }
+        );
+      } catch {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
+          { cwd: studioRoot, timeout: 120000 }
+        );
+      }
     }
     await fs.rm(rawPath, { force: true }).catch(() => {});
     const st = await fs.stat(outPath).catch(() => ({ size: 0 }));

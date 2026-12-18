@@ -129,9 +129,17 @@ export function streamAgentCli({
     } else if (engine === 'codex') {
       cmd = 'codex';
       args = ['exec', `${sysPromptText.trim()}\n\nRequest: ${message}`];
+    } else if (engine === 'opencode') {
+      cmd = 'opencode';
+      args = ['run', `${sysPromptText.trim()}\n\nRequest: ${message}`];
+    } else if (engine === 'kilo') {
+      cmd = 'kilo';
+      args = ['run', `${sysPromptText.trim()}\n\nRequest: ${message}`];
     } else {
       return reject(new Error(`Unsupported engine: ${engine}`));
     }
+
+    const useShell = process.platform === 'win32' && (engine === 'opencode' || engine === 'kilo' || engine === 'codex');
 
     const child = spawn(cmd, args, {
       cwd: projectDir,
@@ -142,7 +150,7 @@ export function streamAgentCli({
         CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
         ...extraEnv
       },
-      shell: false
+      shell: useShell
     });
 
     onSpawn?.(child);

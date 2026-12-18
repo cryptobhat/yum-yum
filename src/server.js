@@ -135,7 +135,7 @@ async function renderProjectMp4(projectPaths, filename = 'video.mp4', quality = 
     [hfBin, 'render', projectPaths.workspaceDir, '--output', rawPath, '--quality', safeQuality, '--workers', String(workers), '--experimental-fast-capture'],
     { cwd: STUDIO_ROOT, timeout: 180000 }
   );
-  // Fast remux with faststart (zero re-encode overhead when already H.264); fallback to ultrafast re-encode only if needed
+  // Fast remux with faststart (zero re-encode overhead when already H.264); fallback to Intel QSV GPU encode, then ultrafast CPU
   try {
     await execFileAsync(
       'ffmpeg',
@@ -143,11 +143,19 @@ async function renderProjectMp4(projectPaths, filename = 'video.mp4', quality = 
       { cwd: STUDIO_ROOT, timeout: 60000 }
     );
   } catch {
-    await execFileAsync(
-      'ffmpeg',
-      ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-      { cwd: STUDIO_ROOT, timeout: 120000 }
-    );
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', rawPath, '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-pix_fmt', 'nv12', '-movflags', '+faststart', '-c:a', 'aac', outPath],
+        { cwd: STUDIO_ROOT, timeout: 120000 }
+      );
+    } catch {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
+        { cwd: STUDIO_ROOT, timeout: 120000 }
+      );
+    }
   }
   await fs.rm(rawPath, { force: true }).catch(() => {});
   return { ok: true, outputUrl: `/projects/${projectPaths.id}/output/${safeName}`, outPath };

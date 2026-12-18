@@ -23,6 +23,8 @@ const ENGINES = [
   ['agy', 'Antigravity (agy CLI)'],
   ['claude', 'Claude Code CLI'],
   ['codex', 'Codex CLI'],
+  ['opencode', 'OpenCode CLI (Free AI)'],
+  ['kilo', 'Kilo Code CLI (Free AI)'],
   ['gemini-web', 'Gemini Web (Chrome)']
 ];
 
