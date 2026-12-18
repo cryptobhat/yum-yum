@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
@@ -31,6 +32,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STUDIO_ROOT = path.resolve(__dirname, '..');
 const ENV_PATH = path.join(STUDIO_ROOT, '.env');
 const activeChildren = new Map();
+const activeAborts = new Map();
 
 process.on('uncaughtException', (err) => console.error('[uncaughtException]', err.message));
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err?.message || err));
@@ -44,7 +46,8 @@ const runtimeConfig = {
   openrouterApiKey: process.env.OPENROUTER_API_KEY || '',
   falApiKey: process.env.FAL_API_KEY || '',
   sarvamApiKey: process.env.SARVAM_API_KEY || '',
-  elevenlabsApiKey: process.env.ELEVENLABS_API_KEY || ''
+  elevenlabsApiKey: process.env.ELEVENLABS_API_KEY || '',
+  metaAdLibraryToken: process.env.META_AD_LIBRARY_TOKEN || ''
 };
 
 async function preAnalyzeMedia(assetsDir, filename) {
@@ -92,7 +95,13 @@ app.use(express.static(path.join(STUDIO_ROOT, 'public'), {
     }
   }
 }));
-app.use('/projects', express.static(path.join(STUDIO_ROOT, 'projects')));
+app.use('/projects', express.static(path.join(STUDIO_ROOT, 'projects'), {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+  }
+}));
 
 const upload = multer({
   limits: { fileSize: 2 * 1024 * 1024 * 1024 },
@@ -107,18 +116,23 @@ const upload = multer({
   })
 });
 
-async function renderProjectMp4(projectPaths, filename = 'video.mp4') {
+async function renderProjectMp4(projectPaths, filename = 'video.mp4', quality = 'standard') {
   const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeQuality = ['draft', 'standard', 'looks', 'delivery'].includes(quality) ? quality : 'standard';
+  const workers = Math.min(6, Math.max(2, (os.cpus()?.length || 4) - 2));
   await fs.mkdir(projectPaths.outputDir, { recursive: true });
   const rawPath = path.join(projectPaths.outputDir, `_raw_${safeName}`);
   const outPath = path.join(projectPaths.outputDir, safeName);
   const hfFontsBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes-localize-fonts.mjs');
   const hfBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
-  // Localize Google Fonts before rendering so Kannada/Hindi/Tamil/English fonts never fall back
-  await execFileAsync(process.execPath, [hfFontsBin, projectPaths.workspaceDir], { cwd: STUDIO_ROOT, timeout: 30000 }).catch(() => {});
+  // Localize Google Fonts only if index.html actually uses them
+  const htmlText = await fs.readFile(path.join(projectPaths.workspaceDir, 'index.html'), 'utf8').catch(() => '');
+  if (htmlText.includes('fonts.googleapis.com')) {
+    await execFileAsync('node', [hfFontsBin, projectPaths.workspaceDir], { cwd: STUDIO_ROOT, timeout: 30000 }).catch(() => {});
+  }
   await execFileAsync(
-    process.execPath,
-    [hfBin, 'render', projectPaths.workspaceDir, '--output', rawPath],
+    'node',
+    [hfBin, 'render', projectPaths.workspaceDir, '--output', rawPath, '--quality', safeQuality, '--workers', String(workers), '--experimental-fast-capture'],
     { cwd: STUDIO_ROOT, timeout: 180000 }
   );
   // Fast remux with faststart (zero re-encode overhead when already H.264); fallback to ultrafast re-encode only if needed
@@ -157,9 +171,10 @@ async function hasCmd(name) {
 }
 
 app.get('/api/setup', async (_req, res) => {
-  const [chrome, ffmpeg, claude, agy, codex] = await Promise.all([
+  const [chrome, ffmpeg, python, claude, agy, codex] = await Promise.all([
     checkChromeCdp(runtimeConfig.chromeCdpUrl),
     hasCmd('ffmpeg'),
+    hasCmd('python'),
     hasCmd('claude'),
     hasCmd('agy'),
     hasCmd('codex')
@@ -167,11 +182,16 @@ app.get('/api/setup', async (_req, res) => {
   res.json({
     node: process.version,
     ffmpeg,
+    python,
     hyperframes: true,
     claude,
     agy,
     codex,
-    chromeCdp: chrome.connected
+    chromeCdp: chrome.connected,
+    sarvamSet: Boolean(runtimeConfig.sarvamApiKey),
+    openrouterSet: Boolean(runtimeConfig.openrouterApiKey),
+    deepseekSet: Boolean(runtimeConfig.deepseekApiKey),
+    metaAdLibrarySet: Boolean(runtimeConfig.metaAdLibraryToken)
   });
 });
 
@@ -216,6 +236,7 @@ app.get('/api/settings', (_req, res) => {
     falSet: Boolean(runtimeConfig.falApiKey),
     sarvamSet: Boolean(runtimeConfig.sarvamApiKey),
     elevenlabsSet: Boolean(runtimeConfig.elevenlabsApiKey),
+    metaAdLibrarySet: Boolean(runtimeConfig.metaAdLibraryToken),
     chromeCdpUrl: runtimeConfig.chromeCdpUrl
   });
 });
@@ -229,12 +250,19 @@ app.post('/api/settings', async (req, res) => {
     openrouterApiKey: 'OPENROUTER_API_KEY',
     falApiKey: 'FAL_API_KEY',
     sarvamApiKey: 'SARVAM_API_KEY',
-    elevenlabsApiKey: 'ELEVENLABS_API_KEY'
+    elevenlabsApiKey: 'ELEVENLABS_API_KEY',
+    metaAdLibraryToken: 'META_AD_LIBRARY_TOKEN'
   };
   for (const k of Object.keys(map)) {
-    if (typeof b[k] === 'string' && b[k].trim()) runtimeConfig[k] = b[k].trim();
+    if (typeof b[k] === 'string' && b[k].trim()) {
+      runtimeConfig[k] = b[k].trim();
+      process.env[map[k]] = runtimeConfig[k];
+    }
   }
-  if (typeof b.chromeCdpUrl === 'string' && b.chromeCdpUrl.trim()) runtimeConfig.chromeCdpUrl = b.chromeCdpUrl.trim();
+  if (typeof b.chromeCdpUrl === 'string' && b.chromeCdpUrl.trim()) {
+    runtimeConfig.chromeCdpUrl = b.chromeCdpUrl.trim();
+    process.env.CHROME_CDP_URL = runtimeConfig.chromeCdpUrl;
+  }
 
   const lines = [
     `CHROME_CDP_URL=${runtimeConfig.chromeCdpUrl}`,
@@ -247,29 +275,51 @@ app.post('/api/settings', async (req, res) => {
 });
 
 app.post('/api/projects/:id/cancel', (req, res) => {
+  let cancelled = false;
   const child = activeChildren.get(req.params.id);
   if (child) {
-    child.kill();
+    try { child.kill(); } catch {}
     activeChildren.delete(req.params.id);
-    return res.json({ ok: true, cancelled: true });
+    cancelled = true;
   }
-  res.json({ ok: true, cancelled: false });
+  const ac = activeAborts.get(req.params.id);
+  if (ac) {
+    try { ac.abort(); } catch {}
+    activeAborts.delete(req.params.id);
+    cancelled = true;
+  }
+  res.json({ ok: true, cancelled });
 });
 
 app.get('/api/projects/:id', async (req, res) => {
   const { paths, meta } = await ensureProject(STUDIO_ROOT, req.params.id);
-  const [assets, outputs, html] = await Promise.all([
-    fs.readdir(paths.assetsDir).catch(() => []),
-    fs.readdir(paths.outputDir).catch(() => []),
+  const [rawAssets, rawOutputs, html] = await Promise.all([
+    fs.readdir(paths.assetsDir, { withFileTypes: true }).catch(() => []),
+    fs.readdir(paths.outputDir, { withFileTypes: true }).catch(() => []),
     fs.readFile(paths.htmlPath, 'utf8').catch(() => '')
   ]);
+  const assets = rawAssets.filter((e) => e.isFile() && !e.name.startsWith('.')).map((e) => e.name);
+  const outputs = rawOutputs.filter((e) => e.isFile() && !e.name.startsWith('.')).map((e) => e.name);
   res.json({ project: meta, assets, outputs, html, aspectRatio: detectAspect(html) });
+});
+
+app.delete('/api/projects/:id/assets/:filename', async (req, res) => {
+  const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
+  const safeName = path.basename(req.params.filename || '');
+  if (!safeName || safeName.startsWith('.')) return res.status(400).json({ error: 'Invalid filename' });
+  const target = path.join(paths.assetsDir, safeName);
+  await fs.rm(target, { force: true }).catch(() => {});
+  res.json({ ok: true });
 });
 
 app.delete('/api/projects/:id', async (req, res) => {
   if (req.params.id === 'default') {
     return res.status(400).json({ error: 'Cannot delete default project' });
   }
+  const child = activeChildren.get(req.params.id);
+  if (child) { try { child.kill(); } catch {} activeChildren.delete(req.params.id); }
+  const ac = activeAborts.get(req.params.id);
+  if (ac) { try { ac.abort(); } catch {} activeAborts.delete(req.params.id); }
   await deleteProject(STUDIO_ROOT, req.params.id);
   res.json({ ok: true });
 });
@@ -338,7 +388,14 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
     Connection: 'keep-alive'
   });
 
-  const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  let closed = false;
+  req.on('close', () => {
+    closed = true;
+  });
+  const send = (payload) => {
+    if (closed || res.writableEnded) return;
+    try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch {}
+  };
 
   try {
     meta.messages.push({ role: 'user', text, ts: Date.now() });
@@ -360,9 +417,11 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
         send({ type: 'delta', text: webRes.reply });
         meta.messages.push({ role: 'assistant', text: webRes.reply, tools: ['gemini-web'], ts: Date.now() });
         await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
-        send({ type: 'done', compositionUpdated: true, renderedUrl: null });
+        send({ type: 'done', compositionUpdated: true, aspectRatio: detectAspect(webRes.html), renderedUrl: null });
       } else {
         send({ type: 'delta', text: webRes.message });
+        meta.messages.push({ role: 'assistant', text: webRes.message, tools: ['gemini-web'], ts: Date.now() });
+        await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
         send({ type: 'done', compositionUpdated: false, renderedUrl: null });
       }
       return res.end();
@@ -370,17 +429,25 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
 
     if (DIRECT_PROVIDERS[engine]) {
       const apiKey = runtimeConfig[`${engine}ApiKey`] || '';
-      const directRes = await runDirectApi({
-        provider: engine,
-        tier,
-        apiKey,
-        message: text,
-        history: meta.messages.slice(0, -1),
-        projectDir: paths.dir,
-        studioRoot: STUDIO_ROOT,
-        cdpUrl: runtimeConfig.chromeCdpUrl,
-        onEvent: (evt) => send(evt)
-      });
+      const ac = new AbortController();
+      activeAborts.set(paths.id, ac);
+      let directRes;
+      try {
+        directRes = await runDirectApi({
+          provider: engine,
+          tier,
+          apiKey,
+          message: text,
+          history: meta.messages.slice(0, -1),
+          projectDir: paths.dir,
+          studioRoot: STUDIO_ROOT,
+          cdpUrl: runtimeConfig.chromeCdpUrl,
+          signal: ac.signal,
+          onEvent: (evt) => send(evt)
+        });
+      } finally {
+        activeAborts.delete(paths.id);
+      }
       meta.messages.push({ role: 'assistant', text: directRes.reply, tools: directRes.toolsUsed, ts: Date.now() });
       await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
       const updatedHtml = await fs.readFile(paths.htmlPath, 'utf8').catch(() => '');

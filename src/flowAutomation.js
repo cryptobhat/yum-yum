@@ -2,15 +2,17 @@ import { chromium } from 'playwright-core';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CDP_URL = process.env.CHROME_CDP_URL || 'http://127.0.0.1:9222';
 const DEFAULT_FLOW_URL = process.env.GOOGLE_FLOW_URL || 'https://labs.google/fx/tools/flow';
 const DEFAULT_CHATGPT_URL = process.env.CHATGPT_URL || 'https://chatgpt.com/';
 const DEFAULT_GEMINI_WEB_URL = process.env.GEMINI_WEB_URL || 'https://gemini.google.com/app';
 const DEFAULT_SARVAM_URL = process.env.SARVAM_URL || 'https://dashboard.sarvam.ai/';
 const DEFAULT_GNANI_URL = process.env.GNANI_URL || 'https://www.gnani.ai/';
-const STUDIO_CHROME_PROFILE = path.resolve('C:\\Users\\nagar\\gemini-video-studio\\.chrome-profile');
+const STUDIO_CHROME_PROFILE = path.resolve(__dirname, '..', '.chrome-profile');
 
 export async function checkChromeCdp(cdpUrl = DEFAULT_CDP_URL) {
   try {
@@ -34,7 +36,8 @@ export function launchChromeDebug(startUrl = DEFAULT_FLOW_URL) {
     try { return fsSync.existsSync(p); } catch { return false; }
   });
   if (exe) {
-    const child = spawn(exe, ['--remote-debugging-port=9222', startUrl], {
+    try { fsSync.mkdirSync(STUDIO_CHROME_PROFILE, { recursive: true }); } catch {}
+    const child = spawn(exe, ['--remote-debugging-port=9222', `--user-data-dir=${STUDIO_CHROME_PROFILE}`, startUrl], {
       detached: true,
       stdio: 'ignore'
     });

@@ -44,7 +44,15 @@ export function streamAgentCli({
     const outMp4Path = path.join(projectDir, 'output', 'video.mp4');
     const mcpConfigPath = path.join(studioRoot, 'engine', 'mcp', 'mcp-config.json');
     const sysPromptFile = path.join(studioRoot, 'engine', 'system-prompt.txt');
-    const sysPromptText = await fs.readFile(sysPromptFile, 'utf8').catch(() => 'Video Director.');
+    const lessonsFile = path.join(studioRoot, 'engine', 'lessons.md');
+    const runtimePromptFile = path.join(studioRoot, 'engine', '.runtime-system-prompt.txt');
+
+    const [basePrompt, lessonsText] = await Promise.all([
+      fs.readFile(sysPromptFile, 'utf8').catch(() => 'Video Director.'),
+      fs.readFile(lessonsFile, 'utf8').catch(() => '')
+    ]);
+    const sysPromptText = `${basePrompt.trim()}\n\n${lessonsText.trim()}`.trim();
+    await fs.writeFile(runtimePromptFile, sysPromptText + '\n', 'utf8').catch(() => {});
 
     const beforeHtml = await getMtime(htmlPath);
     const beforeMp4 = await getMtime(outMp4Path);
@@ -52,7 +60,13 @@ export function streamAgentCli({
     let cmd;
     let args;
     let useStdin = false;
-    const extraEnv = {};
+    const extraEnv = {
+      ...(providerConfig.chromeCdpUrl ? { CHROME_CDP_URL: providerConfig.chromeCdpUrl } : {}),
+      ...(providerConfig.sarvamApiKey ? { SARVAM_API_KEY: providerConfig.sarvamApiKey } : {}),
+      ...(providerConfig.metaAdLibraryToken ? { META_AD_LIBRARY_TOKEN: providerConfig.metaAdLibraryToken } : {}),
+      ...(providerConfig.falApiKey ? { FAL_API_KEY: providerConfig.falApiKey } : {}),
+      ...(providerConfig.elevenlabsApiKey ? { ELEVENLABS_API_KEY: providerConfig.elevenlabsApiKey } : {})
+    };
 
     const isClaudeBacked = engine === 'claude' || Boolean(PROVIDER_PRESETS[engine]);
 
@@ -64,7 +78,7 @@ export function streamAgentCli({
       if (preset) {
         const apiKey = providerConfig[`${engine}ApiKey`] || process.env[`${engine.toUpperCase()}_API_KEY`] || '';
         if (!apiKey) {
-          return reject(new Error(`Missing API key for ${preset.label}. Open Settings to add it.`));
+          return reject(new Error(`Missing API key for ${preset.label}. Open Connections to add it.`));
         }
         extraEnv.ANTHROPIC_BASE_URL = providerConfig[`${engine}BaseUrl`] || preset.baseUrl;
         extraEnv.ANTHROPIC_AUTH_TOKEN = apiKey;
@@ -89,18 +103,21 @@ export function streamAgentCli({
         '--effort',
         effortMap[tier] || 'low',
         '--max-turns',
-        '8',
+        '20',
         '--append-system-prompt-file',
-        sysPromptFile
+        runtimePromptFile
       ];
       if (sessionId && engine === 'claude') args.push('--resume', sessionId);
       useStdin = true;
     } else if (engine === 'agy') {
       const effortMap = { eco: 'low', balanced: 'medium', pro: 'high' };
       cmd = 'agy';
+      const promptBody = sessionId
+        ? `${lessonsText.trim() ? `[Active Learned Rules]\n${lessonsText.trim()}\n\n` : ''}Request: ${message}`
+        : `${sysPromptText.trim()}\n\nRequest: ${message}`;
       args = [
         '-p',
-        `${sysPromptText.trim()}\n\nRequest: ${message}`,
+        promptBody,
         '--dangerously-skip-permissions',
         '--disable-slash-commands',
         '--effort',
@@ -145,13 +162,66 @@ export function streamAgentCli({
       if (err) return reject(err);
       const afterHtml = await getMtime(htmlPath);
       const afterMp4 = await getMtime(outMp4Path);
+      const finalReply = fullText.trim() || (afterHtml > beforeHtml ? 'Updated the video preview.' : 'Completed.');
+      if (!fullText.trim()) onEvent?.({ type: 'delta', text: finalReply });
       resolve({
-        reply: fullText.trim() || 'Done.',
+        reply: finalReply,
         sessionId: newSessionId,
         toolsUsed,
         compositionUpdated: afterHtml > beforeHtml,
         rendered: afterMp4 > beforeMp4
       });
+    };
+
+    const handleLine = (line) => {
+      if (!line.trim()) return;
+      try {
+        const evt = JSON.parse(line);
+        if (evt.session_id) newSessionId = evt.session_id;
+        if (evt.step_update?.conversation_id) newSessionId = evt.step_update.conversation_id;
+
+        // Claude / DeepSeek / Kimi / GLM stream-json
+        if (evt.type === 'stream_event' && evt.event?.delta?.type === 'text_delta') {
+          const delta = evt.event.delta.text || '';
+          fullText += delta;
+          onEvent?.({ type: 'delta', text: delta });
+        } else if (evt.type === 'assistant' && Array.isArray(evt.message?.content)) {
+          for (const block of evt.message.content) {
+            if (block.type === 'tool_use') {
+              toolsUsed.push(block.name);
+              onEvent?.({ type: 'tool', name: block.name });
+            }
+          }
+        } else if (evt.type === 'result' && evt.result && !fullText) {
+          fullText = evt.result;
+          onEvent?.({ type: 'delta', text: evt.result });
+        }
+
+        // Antigravity (agy) stream-json
+        if (evt.event === 'step_update' && evt.step_update) {
+          const su = evt.step_update;
+          if (su.text_delta) {
+            fullText += su.text_delta;
+            onEvent?.({ type: 'delta', text: su.text_delta });
+          }
+          if (su.step_type && su.step_type !== 'user_input' && su.step_type !== 'agent_response' && su.state === 'ACTIVE') {
+            const label = su.tool_name || su.step_type;
+            if (!toolsUsed.includes(label)) {
+              toolsUsed.push(label);
+              onEvent?.({ type: 'tool', name: label });
+            }
+          }
+        } else if (evt.event === 'result' && evt.result) {
+          const respText = evt.result.response || evt.result.text || '';
+          if (!fullText && respText) {
+            fullText = respText;
+            onEvent?.({ type: 'delta', text: respText });
+          }
+          setTimeout(() => { try { child.kill(); } catch {} }, 150);
+        }
+      } catch {
+        // ignore non-JSON lines
+      }
     };
 
     child.stdout.on('data', (chunk) => {
@@ -160,55 +230,7 @@ export function streamAgentCli({
         lineBuf += str;
         const lines = lineBuf.split('\n');
         lineBuf = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const evt = JSON.parse(line);
-            if (evt.session_id) newSessionId = evt.session_id;
-            if (evt.step_update?.conversation_id) newSessionId = evt.step_update.conversation_id;
-
-            // Claude / DeepSeek / Kimi / GLM stream-json
-            if (evt.type === 'stream_event' && evt.event?.delta?.type === 'text_delta') {
-              const delta = evt.event.delta.text || '';
-              fullText += delta;
-              onEvent?.({ type: 'delta', text: delta });
-            } else if (evt.type === 'assistant' && Array.isArray(evt.message?.content)) {
-              for (const block of evt.message.content) {
-                if (block.type === 'tool_use') {
-                  toolsUsed.push(block.name);
-                  onEvent?.({ type: 'tool', name: block.name });
-                }
-              }
-            } else if (evt.type === 'result' && evt.result && !fullText) {
-              fullText = evt.result;
-              onEvent?.({ type: 'delta', text: evt.result });
-            }
-
-            // Antigravity (agy) stream-json
-            if (evt.event === 'step_update' && evt.step_update) {
-              const su = evt.step_update;
-              if (su.text_delta) {
-                fullText += su.text_delta;
-                onEvent?.({ type: 'delta', text: su.text_delta });
-              }
-              if (su.step_type && su.step_type !== 'user_input' && su.step_type !== 'agent_response' && su.state === 'ACTIVE') {
-                const label = su.tool_name || su.step_type;
-                if (!toolsUsed.includes(label)) {
-                  toolsUsed.push(label);
-                  onEvent?.({ type: 'tool', name: label });
-                }
-              }
-            } else if (evt.event === 'result' && evt.result) {
-              if (!fullText && evt.result.response) {
-                fullText = evt.result.response;
-                onEvent?.({ type: 'delta', text: evt.result.response });
-              }
-              child.kill();
-            }
-          } catch {
-            // ignore non-JSON lines
-          }
-        }
+        for (const line of lines) handleLine(line);
       } else {
         fullText += str;
         onEvent?.({ type: 'delta', text: str });
@@ -223,6 +245,10 @@ export function streamAgentCli({
     child.on('error', (err) => finish(err));
 
     child.on('close', (code, signal) => {
+      if (lineBuf.trim() && (isClaudeBacked || engine === 'agy')) {
+        handleLine(lineBuf);
+        lineBuf = '';
+      }
       if (signal === 'SIGTERM' || signal === 'SIGKILL' || code === null) {
         return finish(null);
       }

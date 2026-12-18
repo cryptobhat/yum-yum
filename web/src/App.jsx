@@ -39,23 +39,40 @@ const YUM_LOADERS = [
 const TOOL_LABELS = {
   run_command: 'Processing media',
   write_to_file: 'Building video scene',
+  write_file: 'Building video scene',
   replace_file_content: 'Refining video edit',
   multi_replace_file_content: 'Refining video edit',
+  edit_file: 'Refining video edit',
   view_file: 'Reading project files',
+  read_file: 'Inspecting file / QC frame',
   read_composition: 'Reading timeline',
   patch_composition: 'Applying edit',
   write_composition: 'Building timeline',
-  analyze_video_frames: 'Analyzing video frames',
-  analyze_audio: 'Analyzing audio',
+  list_assets: 'Checking project assets',
+  list_skills: 'Listing agent skills',
+  use_skill: 'Loading specialist agent',
+  save_lesson: 'Saving learned rule',
+  analyze_video_frames: 'Running frame-by-frame QC',
+  analyze_audio: 'Analyzing audio levels',
+  transcribe_audio: 'Transcribing speech',
+  color_grade_video: 'Color grading video',
+  auto_mix_audio: 'Mastering VO + BGM audio',
+  ffmpeg_probe: 'Probing media specs',
+  ffmpeg_run: 'Editing video with FFmpeg',
   generate_sfx: 'Generating sound effect',
-  generate_vo_versions: 'Generating voiceover takes',
-  generate_music_versions: 'Generating music beds',
+  generate_vo_sarvam: 'Generating Sarvam AI voiceover',
+  generate_vo_gnani: 'Opening Gnani voiceover',
+  generate_vo_versions: 'Generating 4 Sarvam voice options',
+  generate_tts: 'Generating Sarvam voiceover',
+  generate_music_versions: 'Fetching royalty-free BGM',
   generate_talking_head: 'Generating talking head in Flow',
   generate_image: 'Generating image in ChatGPT',
-  download_youtube: 'Downloading YouTube media',
+  download_youtube: 'Downloading YouTube B-roll',
   render_hyperframes: 'Rendering MP4',
+  render_mp4: 'Rendering MP4',
   search_pinterest: 'Searching Pinterest',
-  search_google: 'Searching web'
+  search_google: 'Searching web',
+  research_competitor_ads: 'Researching competitor Meta ads'
 };
 
 function friendlyTool(name) {
@@ -71,9 +88,12 @@ export default function App() {
 
   // Home state
   const [homePrompt, setHomePrompt] = useState('');
-  const [homeFiles, setHomeFiles] = useState([]);
-  const [engine, setEngine] = useState('agy');
-  const [tier, setTier] = useState('eco');
+  const [homeFiles, setHomeFiles] = useState([]); // { file, url }
+  const [engine, setEngine] = useState(() => localStorage.getItem('yumyum_engine') || 'agy');
+  const [tier, setTier] = useState(() => localStorage.getItem('yumyum_tier') || 'eco');
+  const [newJobName, setNewJobName] = useState('');
+  const [showNewJobInput, setShowNewJobInput] = useState(false);
+  const [connectStatus, setConnectStatus] = useState('');
 
   // Active Job state
   const [activeJob, setActiveJob] = useState(null);
@@ -104,6 +124,7 @@ export default function App() {
   const [setupInfo, setSetupInfo] = useState(null);
   const [settings, setSettings] = useState({});
   const [keyInputs, setKeyInputs] = useState({});
+  const [saveStatus, setSaveStatus] = useState('');
 
   const viewportRef = useRef(null);
   const iframeRef = useRef(null);
@@ -131,6 +152,48 @@ export default function App() {
     const id = setInterval(() => setLoaderIdx((i) => (i + 1) % YUM_LOADERS.length), 2400);
     return () => clearInterval(id);
   }, [isCurrentBusy, rendering]);
+
+  useEffect(() => {
+    localStorage.setItem('yumyum_engine', engine);
+  }, [engine]);
+
+  useEffect(() => {
+    localStorage.setItem('yumyum_tier', tier);
+  }, [tier]);
+
+  useEffect(() => {
+    if (!previewReady || !isPlaying || jobTab !== 'preview' || screen !== 'job') return;
+    const id = setInterval(() => {
+      try {
+        const doc = iframeRef.current?.contentDocument;
+        if (!doc) return;
+        const vid = doc.querySelector('video, audio');
+        if (vid && Number.isFinite(vid.currentTime)) {
+          setCurrentTime(Math.min(duration, Number(vid.currentTime.toFixed(2))));
+          return;
+        }
+        const anim = doc.getAnimations().find((a) => typeof a.currentTime === 'number');
+        if (anim) {
+          const sec = (anim.currentTime / 1000) % Math.max(0.1, duration);
+          setCurrentTime(Number(sec.toFixed(2)));
+        }
+      } catch {}
+    }, 100);
+    return () => clearInterval(id);
+  }, [previewReady, isPlaying, duration, jobTab, screen]);
+
+  function addHomeFiles(fileList) {
+    const entries = Array.from(fileList || []).map((file) => ({ file, url: URL.createObjectURL(file) }));
+    if (entries.length) setHomeFiles((prev) => [...prev, ...entries]);
+  }
+
+  function removeHomeFile(idx) {
+    setHomeFiles((prev) => {
+      const target = prev[idx];
+      if (target?.url) URL.revokeObjectURL(target.url);
+      return prev.filter((_, i) => i !== idx);
+    });
+  }
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -215,9 +278,22 @@ export default function App() {
     setAspectRatio(data.aspectRatio || '16:9');
     const ready = (data.project.messages && data.project.messages.length > 0) || (data.outputs && data.outputs.length > 0);
     setPreviewReady(ready);
+    setPreviewLoaded(false);
+    setCurrentTime(0);
+    setIsPlaying(true);
     setPreviewKey((k) => k + 1);
     setJobTab('preview');
     setScreen('job');
+  }
+
+  async function refreshActiveJobFiles(jobId) {
+    const id = jobId || activeJob?.id;
+    if (!id) return;
+    const data = await fetch(`/api/projects/${id}`).then((r) => r.json()).catch(() => null);
+    if (!data) return;
+    setJobAssets(data.assets || []);
+    setJobOutputs(data.outputs || []);
+    if (data.aspectRatio) setAspectRatio(data.aspectRatio);
   }
 
   async function startFromHome() {
@@ -226,15 +302,16 @@ export default function App() {
     const res = await fetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: (text || homeFiles[0].name).slice(0, 36) })
+      body: JSON.stringify({ name: (text || homeFiles[0].file.name).slice(0, 36) })
     }).then((r) => r.json());
 
     const uploaded = [];
-    for (const f of homeFiles) {
+    for (const item of homeFiles) {
       const fd = new FormData();
-      fd.append('file', f);
+      fd.append('file', item.file);
       const up = await fetch(`/api/projects/${res.project.id}/upload`, { method: 'POST', body: fd }).then((r) => r.json());
       if (up.ok) uploaded.push(`./assets/${up.filename}`);
+      if (item.url) URL.revokeObjectURL(item.url);
     }
     setHomeFiles([]);
     setHomePrompt('');
@@ -264,6 +341,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, engine, tier })
       });
+      if (!res.ok || !res.body) {
+        const errTxt = await res.text().catch(() => `HTTP ${res.status}`);
+        throw new Error(errTxt);
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -276,7 +357,8 @@ export default function App() {
         buf = parts.pop() || '';
         for (const part of parts) {
           if (!part.startsWith('data: ')) continue;
-          const evt = JSON.parse(part.slice(6));
+          let evt;
+          try { evt = JSON.parse(part.slice(6)); } catch { continue; }
           if (evt.type === 'delta') {
             setMessages((prev) => {
               const copy = [...prev];
@@ -294,18 +376,23 @@ export default function App() {
           } else if (evt.type === 'error') {
             setMessages((prev) => {
               const copy = [...prev];
-              copy[copy.length - 1] = { ...copy[copy.length - 1], text: `That did not start. ${evt.message}` };
+              copy[copy.length - 1] = { ...copy[copy.length - 1], text: `Error: ${evt.message}` };
               return copy;
             });
           } else if (evt.type === 'done') {
             if (evt.aspectRatio) setAspectRatio(evt.aspectRatio);
+            // Always refresh Files & Renders tabs so newly generated Sarvam VOs/BGM/clips appear immediately
+            refreshActiveJobFiles(jobId);
             if (evt.compositionUpdated) {
               setPreviewReady(true);
+              setPreviewLoaded(false);
+              setCurrentTime(0);
+              setIsPlaying(true);
               setPreviewKey((k) => k + 1);
               setJobTab('preview');
             }
             if (evt.renderedUrl) {
-              openJob(jobId).then(() => setJobTab('renders'));
+              setJobTab('renders');
             }
           }
         }
@@ -361,13 +448,24 @@ export default function App() {
   }
 
   async function saveAllKeys() {
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(keyInputs)
-    });
-    setKeyInputs({});
-    fetch('/api/settings').then((r) => r.json()).then(setSettings);
+    const payload = Object.fromEntries(Object.entries(keyInputs).filter(([, v]) => typeof v === 'string' && v.trim()));
+    if (!Object.keys(payload).length) return;
+    setSaveStatus('Saving...');
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setKeyInputs({});
+      const fresh = await fetch('/api/settings').then((r) => r.json());
+      setSettings(fresh);
+      setSaveStatus('Saved!');
+      setTimeout(() => setSaveStatus(''), 2500);
+    } catch (e) {
+      setSaveStatus(`Error: ${e.message}`);
+    }
   }
 
   return (
@@ -413,14 +511,30 @@ export default function App() {
       <main className="ax-main">
         {screen === 'home' && (
           <div className="ax-home">
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+              <div style={{ position: 'relative', display: 'grid', placeItems: 'center' }}>
+                <div style={{ position: 'absolute', width: 110, height: 110, borderRadius: '50%', background: 'radial-gradient(circle, rgba(249,115,22,0.28) 0%, transparent 70%)', pointerEvents: 'none' }} />
+                <svg width="96" height="96" viewBox="0 0 36 36" fill="none" aria-hidden="true" style={{ position: 'relative', filter: 'drop-shadow(0 12px 24px rgba(249,115,22,0.22))' }}>
+                  <ellipse cx="18" cy="21" rx="14" ry="11.5" fill="#fff7ed" stroke="#f97316" strokeWidth="1.8" />
+                  <path d="M13 11.5C14.5 9.2 16.5 8.5 18 8.5C19.5 8.5 21.5 9.2 23 11.5" stroke="#f97316" strokeWidth="1.8" strokeLinecap="round" />
+                  <circle cx="13" cy="20" r="1.8" fill="#1c1917" />
+                  <circle cx="23" cy="20" r="1.8" fill="#1c1917" />
+                  <circle cx="13.6" cy="19.3" r="0.55" fill="#fff" />
+                  <circle cx="23.6" cy="19.3" r="0.55" fill="#fff" />
+                  <ellipse cx="9.8" cy="22.5" rx="2.4" ry="1.3" fill="#fb923c" opacity="0.7" />
+                  <ellipse cx="26.2" cy="22.5" rx="2.4" ry="1.3" fill="#fb923c" opacity="0.7" />
+                  <path d="M15.2 23.2C16.2 24.8 19.8 24.8 20.8 23.2" stroke="#1c1917" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              </div>
+              <div style={{ fontSize: 13, fontWeight: 700, letterSpacing: '0.14em', textTransform: 'uppercase', color: 'var(--accent)' }}>YumYum</div>
+            </div>
             <div className="ax-hero-title">Describe what to make or change.</div>
-            <div className="ax-hero-sub">Astryx Studio · Local HyperFrames + FFmpeg · Token-Optimized</div>
             <div
               className="ax-composer-card"
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
-                setHomeFiles((f) => [...f, ...Array.from(e.dataTransfer.files)]);
+                addHomeFiles(e.dataTransfer.files);
               }}
             >
               <textarea
@@ -432,11 +546,12 @@ export default function App() {
               />
               {homeFiles.length > 0 && (
                 <div className="ax-thumb-strip">
-                  {homeFiles.map((f, idx) => (
-                    <div key={idx} className="ax-thumb-chip">
-                      {f.type.startsWith('image/') && <img src={URL.createObjectURL(f)} alt="" />}
-                      <span>{f.name}</span>
-                      <span style={{ cursor: 'pointer' }} onClick={() => setHomeFiles((p) => p.filter((_, i) => i !== idx))}>×</span>
+                  {homeFiles.map((item, idx) => (
+                    <div key={`${item.file.name}-${idx}`} className="ax-thumb-chip">
+                      {item.file.type.startsWith('image/') && <img src={item.url} alt="" />}
+                      {item.file.type.startsWith('video/') && <video src={item.url} muted playsInline style={{ width: 30, height: 30, objectFit: 'cover', borderRadius: 5, background: '#000' }} />}
+                      <span>{item.file.name}</span>
+                      <span style={{ cursor: 'pointer' }} onClick={() => removeHomeFile(idx)}>×</span>
                     </div>
                   ))}
                 </div>
@@ -447,7 +562,7 @@ export default function App() {
                   <input ref={homeFileRef} type="file" hidden multiple onChange={(e) => {
                     const picked = Array.from(e.target.files || []);
                     e.target.value = '';
-                    if (picked.length) setHomeFiles((f) => [...f, ...picked]);
+                    if (picked.length) addHomeFiles(picked);
                   }} />
                   <select className="ax-select" value={engine} onChange={(e) => setEngine(e.target.value)}>
                     {ENGINES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
@@ -473,14 +588,38 @@ export default function App() {
           <div className="ax-page">
             <div className="ax-row">
               <div className="ax-page-title">Jobs</div>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <input className="ax-input" placeholder="Search jobs..." value={jobSearch} onChange={(e) => setJobSearch(e.target.value)} />
-                <button className="ax-btn ax-btn-primary" onClick={async () => {
-                  const name = prompt('Job name:');
-                  if (!name) return;
-                  const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }).then((x) => x.json());
-                  openJob(r.project.id);
-                }}>+ New Job</button>
+                {showNewJobInput ? (
+                  <>
+                    <input
+                      className="ax-input"
+                      autoFocus
+                      placeholder="New job name..."
+                      value={newJobName}
+                      onChange={(e) => setNewJobName(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Escape') { setShowNewJobInput(false); setNewJobName(''); }
+                        if (e.key === 'Enter' && newJobName.trim()) {
+                          const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newJobName.trim() }) }).then((x) => x.json());
+                          setNewJobName('');
+                          setShowNewJobInput(false);
+                          openJob(r.project.id);
+                        }
+                      }}
+                    />
+                    <button className="ax-btn ax-btn-primary" onClick={async () => {
+                      if (!newJobName.trim()) return;
+                      const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newJobName.trim() }) }).then((x) => x.json());
+                      setNewJobName('');
+                      setShowNewJobInput(false);
+                      openJob(r.project.id);
+                    }}>Create</button>
+                    <button className="ax-btn" onClick={() => { setShowNewJobInput(false); setNewJobName(''); }}>Cancel</button>
+                  </>
+                ) : (
+                  <button className="ax-btn ax-btn-primary" onClick={() => setShowNewJobInput(true)}>+ New Job</button>
+                )}
               </div>
             </div>
             <div className="ax-grid">
@@ -491,7 +630,15 @@ export default function App() {
                   <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                     <button className="ax-btn ax-btn-primary" onClick={() => openJob(p.id)}>Open</button>
                     {p.id !== 'default' && (
-                      <button className="ax-btn" onClick={() => fetch(`/api/projects/${p.id}`, { method: 'DELETE' }).then(refreshStatus)}>Delete</button>
+                      <button
+                        className="ax-btn"
+                        onClick={async () => {
+                          if (!window.confirm(`Delete job "${p.name}" and all its files?`)) return;
+                          await fetch(`/api/projects/${p.id}`, { method: 'DELETE' });
+                          if (activeJob?.id === p.id) setActiveJob(null);
+                          refreshStatus();
+                        }}
+                      >Delete</button>
                     )}
                   </div>
                 </div>
@@ -546,7 +693,11 @@ export default function App() {
             {setupInfo && [
               ['Node.js Runtime', true, setupInfo.node],
               ['FFmpeg (local video/audio)', setupInfo.ffmpeg, setupInfo.ffmpeg ? 'Installed' : 'Missing'],
+              ['Python (Whisper transcription)', setupInfo.python, setupInfo.python ? 'Installed' : 'Missing'],
               ['HyperFrames Engine', true, 'Bundled'],
+              ['Sarvam AI Voiceover (bulbul:v3)', setupInfo.sarvamSet, setupInfo.sarvamSet ? 'Connected' : 'Add in Connections'],
+              ['Direct LLM API (OpenRouter / DeepSeek)', setupInfo.openrouterSet || setupInfo.deepseekSet, (setupInfo.openrouterSet || setupInfo.deepseekSet) ? 'Connected' : 'Add in Connections'],
+              ['Meta Ad Library API (Competitor Research)', setupInfo.metaAdLibrarySet, setupInfo.metaAdLibrarySet ? 'Connected' : 'Optional (Public fallback)'],
               ['Claude Code CLI', setupInfo.claude, setupInfo.claude ? 'Ready' : 'Not installed'],
               ['Antigravity CLI (agy)', setupInfo.agy, setupInfo.agy ? 'Ready' : 'Not installed'],
               ['Codex CLI', setupInfo.codex, setupInfo.codex ? 'Ready' : 'Not installed'],
@@ -567,10 +718,16 @@ export default function App() {
           <div className="ax-page">
             <div className="ax-row">
               <div className="ax-page-title">Connections &amp; Admin</div>
-              <button className="ax-btn ax-btn-accent" onClick={saveAllKeys}>Save All Keys</button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {saveStatus && <span className="ax-tag" style={{ color: saveStatus.startsWith('Error') ? '#f87171' : '#4ade80' }}>{saveStatus}</span>}
+                <button className="ax-btn ax-btn-accent" onClick={saveAllKeys}>Save All Keys</button>
+              </div>
             </div>
 
-            <div className="ax-card-meta" style={{ textTransform: 'uppercase', letterSpacing: '0.06em' }}>1-Click Browser Subscriptions ($0 extra)</div>
+            <div className="ax-row">
+              <div className="ax-card-meta" style={{ textTransform: 'uppercase', letterSpacing: '0.06em' }}>1-Click Browser Subscriptions ($0 extra)</div>
+              {connectStatus && <span className="ax-tag">{connectStatus}</span>}
+            </div>
             <div className="ax-grid">
               {[
                 ['Google Flow', 'Talking heads & Veo video', '/api/flow/open'],
@@ -581,7 +738,19 @@ export default function App() {
                 <div key={title} className="ax-card">
                   <div className="ax-card-title">{title}</div>
                   <div className="ax-card-meta">{desc}</div>
-                  <button className="ax-btn" onClick={() => fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })}>Connect in 1 Click</button>
+                  <button
+                    className="ax-btn"
+                    onClick={async () => {
+                      setConnectStatus(`Opening ${title}...`);
+                      try {
+                        const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((x) => x.json());
+                        setConnectStatus(r.ok ? `${title} opened in Chrome` : (r.message || `Could not open ${title}`));
+                      } catch (e) {
+                        setConnectStatus(`Failed: ${e.message}`);
+                      }
+                      setTimeout(() => setConnectStatus(''), 4000);
+                    }}
+                  >Connect in 1 Click</button>
                 </div>
               ))}
             </div>
@@ -594,18 +763,36 @@ export default function App() {
                 ['glmApiKey', 'glmSet', 'Zhipu GLM (Z.AI)', '...'],
                 ['openrouterApiKey', 'openrouterSet', 'OpenRouter (Any Model)', 'sk-or-...'],
                 ['falApiKey', 'falSet', 'fal.ai (Kling / Wan / Flux)', 'fal key...'],
-                ['sarvamApiKey', 'sarvamSet', 'Sarvam AI API', 'sarvam key...'],
-                ['elevenlabsApiKey', 'elevenlabsSet', 'ElevenLabs (Optional)', 'xi-...']
+                ['sarvamApiKey', 'sarvamSet', 'Sarvam AI API (bulbul:v3)', 'sarvam key...'],
+                ['elevenlabsApiKey', 'elevenlabsSet', 'ElevenLabs (Optional)', 'xi-...'],
+                ['metaAdLibraryToken', 'metaAdLibrarySet', 'Meta Ad Library API (Competitor Research)', 'EAAG...']
               ].map(([field, flag, label, ph]) => (
                 <div key={field} className="ax-card">
                   <div className="ax-card-title">{label}</div>
-                  <div className="ax-card-meta">{settings[flag] ? 'Connected' : 'Not set'}</div>
-                  <input
-                    className="ax-input"
-                    placeholder={ph}
-                    value={keyInputs[field] || ''}
-                    onChange={(e) => setKeyInputs((k) => ({ ...k, [field]: e.target.value }))}
-                  />
+                  <div className="ax-card-meta" style={{ display: 'flex', alignItems: 'center', gap: 6, color: settings[flag] ? '#4ade80' : 'var(--dim)' }}>
+                    <span className={`ax-dot ${settings[flag] ? 'ok' : ''}`} />
+                    <span>{settings[flag] ? 'Connected' : 'Not set'}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="ax-input"
+                      type="password"
+                      autoComplete="off"
+                      style={{ flex: 1 }}
+                      placeholder={ph}
+                      value={keyInputs[field] || ''}
+                      onChange={(e) => setKeyInputs((k) => ({ ...k, [field]: e.target.value }))}
+                      onKeyDown={(e) => { if (e.key === 'Enter') saveAllKeys(); }}
+                    />
+                    <button
+                      className="ax-btn ax-btn-accent"
+                      type="button"
+                      disabled={!keyInputs[field]?.trim()}
+                      onClick={saveAllKeys}
+                    >
+                      Save
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -654,7 +841,7 @@ export default function App() {
                             <span className="ax-brand-dot" />
                             {YUM_LOADERS[loaderIdx]}
                           </span>
-                        ) : '')}
+                        ) : <span style={{ color: 'var(--dim)' }}>Stopped.</span>)}
                       </div>
                     </div>
                   ))}
@@ -671,9 +858,11 @@ export default function App() {
                       {jobAssets.map((f) => {
                         const url = `/projects/${activeJob.id}/workspace/assets/${encodeURIComponent(f)}`;
                         const isImg = /\.(png|jpe?g|webp|gif)$/i.test(f);
+                        const isVid = /\.(mp4|webm|mov|mkv)$/i.test(f);
                         return (
                           <div key={f} className="ax-thumb-chip" onClick={() => setChatInput((v) => `${v ? v + ' ' : ''}./assets/${f}`)}>
                             {isImg && <img src={url} alt="" />}
+                            {isVid && <video src={url} muted playsInline style={{ width: 30, height: 30, objectFit: 'cover', borderRadius: 5, background: '#000' }} />}
                             <span>{f}</span>
                           </div>
                         );
@@ -737,6 +926,16 @@ export default function App() {
                         {commentMode ? 'Tap Frame to Pin...' : 'Comment on Frame'}
                       </button>
                       <button className="ax-btn" onClick={() => { setPreviewKey((k) => k + 1); setCurrentTime(0); setIsPlaying(true); }}>Replay</button>
+                      <button
+                        className="ax-btn"
+                        onClick={() => {
+                          if (document.fullscreenElement) {
+                            document.exitFullscreen().catch(() => {});
+                          } else {
+                            viewportRef.current?.requestFullscreen?.().catch(() => {});
+                          }
+                        }}
+                      >Fullscreen</button>
                     </div>
                   )}
                 </div>
@@ -770,12 +969,16 @@ export default function App() {
                                   const vp = viewportRef.current;
                                   const ifr = iframeRef.current;
                                   const doc = ifr?.contentDocument;
+                                  if (doc?.head && !doc.getElementById('yumyum-fit')) {
+                                    const st = doc.createElement('style');
+                                    st.id = 'yumyum-fit';
+                                    st.textContent = 'html,body,#root{width:100%!important;height:100%!important;margin:0!important;overflow:hidden!important}video{width:100%!important;height:100%!important;object-fit:cover!important}';
+                                    doc.head.appendChild(st);
+                                  }
                                   const root = doc?.querySelector('[data-composition-id], [data-width], #root') || doc?.body;
                                   const d = Number(root?.getAttribute?.('data-duration')) || 5;
-                                  const attrW = Number(root?.getAttribute?.('data-width')) || 0;
-                                  const attrH = Number(root?.getAttribute?.('data-height')) || 0;
-                                  const w = root?.offsetWidth || attrW || (aspectRatio === '9:16' ? 1080 : 1920);
-                                  const h = root?.offsetHeight || attrH || (aspectRatio === '9:16' ? 1920 : 1080);
+                                  const w = Number(root?.getAttribute?.('data-width')) || (aspectRatio === '9:16' ? 1080 : 1920);
+                                  const h = Number(root?.getAttribute?.('data-height')) || (aspectRatio === '9:16' ? 1920 : 1080);
                                   setDuration(d);
                                   if (vp && ifr) {
                                     const rect = vp.getBoundingClientRect();
@@ -855,23 +1058,38 @@ export default function App() {
                   )}
 
                   {jobTab === 'files' && (
-                    <div className="ax-grid">
-                      {jobAssets.length === 0 && <div className="ax-card-meta">No files uploaded yet.</div>}
-                      {jobAssets.map((f) => {
-                        const url = `/projects/${activeJob.id}/workspace/assets/${encodeURIComponent(f)}`;
-                        const isImg = /\.(png|jpe?g|webp|gif)$/i.test(f);
-                        const isVid = /\.(mp4|webm|mov)$/i.test(f);
-                        const isAud = /\.(wav|mp3|m4a|ogg)$/i.test(f);
-                        return (
-                          <div key={f} className="ax-card">
-                            {isImg && <img src={url} alt="" style={{ width: '100%', height: 120, objectFit: 'cover', borderRadius: 6 }} />}
-                            {isVid && <video src={url} controls style={{ width: '100%', maxHeight: 130, borderRadius: 6, background: '#000' }} />}
-                            {isAud && <audio src={url} controls style={{ width: '100%', height: 34 }} />}
-                            <div className="ax-card-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{f}</div>
-                            <button className="ax-btn" onClick={() => setChatInput((v) => `${v ? v + ' ' : ''}./assets/${f}`)}>Use in chat</button>
-                          </div>
-                        );
-                      })}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      <div className="ax-row">
+                        <div className="ax-card-meta">{jobAssets.length} file(s) in workspace/assets</div>
+                        <button className="ax-btn" onClick={() => refreshActiveJobFiles(activeJob.id)}>Refresh Files</button>
+                      </div>
+                      <div className="ax-grid">
+                        {jobAssets.length === 0 && <div className="ax-card-meta">No files uploaded or generated yet.</div>}
+                        {jobAssets.map((f) => {
+                          const url = `/projects/${activeJob.id}/workspace/assets/${encodeURIComponent(f)}`;
+                          const isImg = /\.(png|jpe?g|webp|gif)$/i.test(f);
+                          const isVid = /\.(mp4|webm|mov)$/i.test(f);
+                          const isAud = /\.(wav|mp3|m4a|ogg)$/i.test(f);
+                          return (
+                            <div key={f} className="ax-card">
+                              {isImg && <img src={url} alt="" style={{ width: '100%', height: 120, objectFit: 'cover', borderRadius: 6 }} />}
+                              {isVid && <video src={url} controls style={{ width: '100%', maxHeight: 130, borderRadius: 6, background: '#000' }} />}
+                              {isAud && <audio src={`${url}?t=${previewKey}`} controls style={{ width: '100%', height: 34 }} />}
+                              <div className="ax-card-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={f}>{f}</div>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <button className="ax-btn" style={{ flex: 1 }} onClick={() => setChatInput((v) => `${v ? v + ' ' : ''}./assets/${f}`)}>Use in chat</button>
+                                <button
+                                  className="ax-btn ax-btn-danger"
+                                  onClick={async () => {
+                                    await fetch(`/api/projects/${activeJob.id}/assets/${encodeURIComponent(f)}`, { method: 'DELETE' });
+                                    refreshActiveJobFiles(activeJob.id);
+                                  }}
+                                >Delete</button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
 

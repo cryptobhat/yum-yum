@@ -1,10 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { runGoogleFlow, runChatGptImage, runSarvamVo, runGnaniVo } from '../src/flowAutomation.js';
-
-const execFileAsync = promisify(execFile);
+import { CREATIVE_TOOLS, executeCreativeTool } from './mcp/creative.mjs';
 
 export const DIRECT_PROVIDERS = {
   deepseek: {
@@ -29,7 +25,7 @@ export const DIRECT_PROVIDERS = {
   }
 };
 
-const TOOLS = [
+const COMPOSITION_TOOLS = [
   {
     type: 'function',
     function: {
@@ -57,78 +53,26 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'write_composition',
-      description: 'Write complete workspace/index.html when creating a new video layout.',
+      description: 'Write complete workspace/index.html when creating or redesigning a video layout.',
       parameters: {
         type: 'object',
         properties: { html: { type: 'string' } },
         required: ['html']
       }
     }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'list_assets',
-      description: 'List uploaded/generated files and cached media analysis in workspace/assets/.',
-      parameters: { type: 'object', properties: {} }
-    }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'open_google_flow',
-      description: 'Open Google Flow in Studio Chrome for talking-head or AI video generation.',
-      parameters: {
-        type: 'object',
-        properties: { prompt: { type: 'string' } },
-        required: ['prompt']
-      }
-    }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'open_chatgpt_image',
-      description: 'Open ChatGPT in Studio Chrome to generate an image.',
-      parameters: {
-        type: 'object',
-        properties: { prompt: { type: 'string' } },
-        required: ['prompt']
-      }
-    }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'open_sarvam_vo',
-      description: 'Open Sarvam AI in Studio Chrome for Indian voiceover.',
-      parameters: {
-        type: 'object',
-        properties: { text: { type: 'string' } },
-        required: ['text']
-      }
-    }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'open_gnani_vo',
-      description: 'Open Gnani.ai in Studio Chrome for voiceover.',
-      parameters: {
-        type: 'object',
-        properties: { text: { type: 'string' } },
-        required: ['text']
-      }
-    }
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'render_mp4',
-      description: 'Render workspace/index.html to output/video.mp4.',
-      parameters: { type: 'object', properties: {} }
-    }
   }
+];
+
+const TOOLS = [
+  ...COMPOSITION_TOOLS,
+  ...CREATIVE_TOOLS.map((t) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.inputSchema
+    }
+  }))
 ];
 
 export async function runDirectApi({
@@ -140,6 +84,7 @@ export async function runDirectApi({
   projectDir,
   studioRoot,
   cdpUrl,
+  signal,
   onEvent
 }) {
   const preset = DIRECT_PROVIDERS[provider];
@@ -148,12 +93,15 @@ export async function runDirectApi({
 
   const htmlPath = path.join(projectDir, 'workspace', 'index.html');
   const assetsDir = path.join(projectDir, 'workspace', 'assets');
-  const outputDir = path.join(projectDir, 'output');
-  const sysPrompt = await fs.readFile(path.join(studioRoot, 'engine', 'system-prompt.txt'), 'utf8').catch(() => 'Video Director.');
+  const [baseSysPrompt, lessonsText] = await Promise.all([
+    fs.readFile(path.join(studioRoot, 'engine', 'system-prompt.txt'), 'utf8').catch(() => 'Video Director.'),
+    fs.readFile(path.join(studioRoot, 'engine', 'lessons.md'), 'utf8').catch(() => '')
+  ]);
+  const sysPrompt = `${baseSysPrompt.trim()}\n\nDirect composition tools available: read_composition, patch_composition, write_composition (plus all MCP tools listed above).\n\n${lessonsText.trim()}`.trim();
 
   const messages = [
     { role: 'system', content: sysPrompt },
-    ...history.slice(-8).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text })),
+    ...history.slice(-10).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.text || '') })),
     { role: 'user', content: message }
   ];
 
@@ -161,9 +109,16 @@ export async function runDirectApi({
   let rendered = false;
   const toolsUsed = [];
 
-  for (let step = 0; step < 6; step++) {
+  for (let step = 0; step < 16; step++) {
+    if (signal?.aborted) {
+      const stopMsg = 'Stopped.';
+      onEvent?.({ type: 'delta', text: stopMsg });
+      return { reply: stopMsg, toolsUsed, compositionUpdated, rendered };
+    }
+
     const res = await fetch(`${preset.baseUrl}/chat/completions`, {
       method: 'POST',
+      signal,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`
@@ -178,7 +133,7 @@ export async function runDirectApi({
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`${preset.label} API error (${res.status}): ${errBody.slice(0, 200)}`);
+      throw new Error(`${preset.label} API error (${res.status}): ${errBody.slice(0, 240)}`);
     }
 
     const data = await res.json();
@@ -186,7 +141,7 @@ export async function runDirectApi({
     if (!msg) break;
 
     if (!msg.tool_calls || msg.tool_calls.length === 0) {
-      const reply = (msg.content || 'Done.').trim();
+      const reply = (msg.content || (compositionUpdated ? 'Updated the video preview.' : 'Done.')).trim();
       onEvent?.({ type: 'delta', text: reply });
       return { reply, toolsUsed, compositionUpdated, rendered };
     }
@@ -194,65 +149,61 @@ export async function runDirectApi({
     messages.push(msg);
 
     for (const tc of msg.tool_calls) {
-      const name = tc.function.name;
-      const args = JSON.parse(tc.function.arguments || '{}');
+      if (signal?.aborted) break;
+      const name = tc.function?.name || 'unknown';
       toolsUsed.push(name);
       onEvent?.({ type: 'tool', name });
 
       let out;
       try {
+        let args = {};
+        if (tc.function?.arguments) {
+          try {
+            args = JSON.parse(tc.function.arguments);
+          } catch (parseErr) {
+            throw new Error(`Invalid JSON arguments for ${name}: ${parseErr.message}`);
+          }
+        }
+
         if (name === 'read_composition') {
           out = { html: await fs.readFile(htmlPath, 'utf8') };
         } else if (name === 'patch_composition') {
           const cur = await fs.readFile(htmlPath, 'utf8');
           if (!cur.includes(args.find)) {
-            out = { ok: false, error: 'Target text not found' };
+            out = { ok: false, error: 'Target text not found in workspace/index.html' };
           } else {
             await fs.writeFile(htmlPath, cur.replace(args.find, args.replace), 'utf8');
             compositionUpdated = true;
             out = { ok: true };
           }
         } else if (name === 'write_composition') {
-          await fs.writeFile(htmlPath, args.html, 'utf8');
+          await fs.writeFile(htmlPath, String(args.html || ''), 'utf8');
           compositionUpdated = true;
           out = { ok: true };
         } else if (name === 'list_assets') {
-          const files = (await fs.readdir(assetsDir).catch(() => [])).filter((f) => !f.startsWith('.'));
+          const base = await executeCreativeTool({ name, args, projectDir, studioRoot, cdpUrl });
           const cacheDir = path.join(assetsDir, '.cache');
           const cached = {};
-          for (const f of files) {
+          for (const f of base.assets || []) {
             const c = await fs.readFile(path.join(cacheDir, `${f}.json`), 'utf8').catch(() => null);
             if (c) cached[f] = JSON.parse(c);
           }
-          out = { files, preAnalysis: cached };
-        } else if (name === 'open_google_flow') {
-          out = await runGoogleFlow({ prompt: args.prompt, assetsDir, cdpUrl });
-        } else if (name === 'open_chatgpt_image') {
-          out = await runChatGptImage({ prompt: args.prompt, cdpUrl });
-        } else if (name === 'open_sarvam_vo') {
-          out = await runSarvamVo({ text: args.text, cdpUrl });
-        } else if (name === 'open_gnani_vo') {
-          out = await runGnaniVo({ text: args.text, cdpUrl });
-        } else if (name === 'render_mp4') {
-          await fs.mkdir(outputDir, { recursive: true });
-          const outPath = path.join(outputDir, 'video.mp4');
-          const hfBin = path.join(studioRoot, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
-          await execFileAsync(process.execPath, [hfBin, 'render', path.join(projectDir, 'workspace'), '--output', outPath], {
-            cwd: studioRoot,
-            timeout: 180000
-          });
-          rendered = true;
-          out = { ok: true, file: 'video.mp4' };
+          out = { ...base, preAnalysis: cached };
         } else {
-          out = { error: `Unknown tool ${name}` };
+          out = await executeCreativeTool({ name, args, projectDir, studioRoot, cdpUrl });
+          if (name === 'render_hyperframes' && out?.ok) rendered = true;
         }
       } catch (e) {
-        out = { error: e.message };
+        out = { ok: false, error: e.message };
       }
 
       messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out) });
     }
   }
 
-  return { reply: 'Completed.', toolsUsed, compositionUpdated, rendered };
+  const fallbackReply = compositionUpdated
+    ? 'Finished applying your edits and updated the preview.'
+    : 'Completed the requested steps.';
+  onEvent?.({ type: 'delta', text: fallbackReply });
+  return { reply: fallbackReply, toolsUsed, compositionUpdated, rendered };
 }

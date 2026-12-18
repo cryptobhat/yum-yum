@@ -6,6 +6,10 @@
       "env": {
         "CHROME_CDP_URL": "http://127.0.0.1:9222"
       }
+    },
+    "deskdive": {
+      "command": "C:/Users/nagar/tools/deskdive/deskdive.exe",
+      "args": ["mcp"]
     }
   }
 }

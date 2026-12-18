@@ -1,6 +1,9 @@
 import sys, json
 from faster_whisper import WhisperModel
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 audio_path = sys.argv[1]
 lang = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "auto" else None
 
