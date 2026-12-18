@@ -60,6 +60,7 @@ export function streamAgentCli({
     let cmd;
     let args;
     let useStdin = false;
+    let stdinPayload = message;
     const extraEnv = {
       ...(providerConfig.chromeCdpUrl ? { CHROME_CDP_URL: providerConfig.chromeCdpUrl } : {}),
       ...(providerConfig.sarvamApiKey ? { SARVAM_API_KEY: providerConfig.sarvamApiKey } : {}),
@@ -131,10 +132,14 @@ export function streamAgentCli({
       args = ['exec', `${sysPromptText.trim()}\n\nRequest: ${message}`];
     } else if (engine === 'opencode') {
       cmd = 'opencode';
-      args = ['run', `${sysPromptText.trim()}\n\nRequest: ${message}`];
+      args = ['run'];
+      useStdin = true;
+      stdinPayload = `${sysPromptText.trim()}\n\nRequest: ${message}`;
     } else if (engine === 'kilo') {
       cmd = 'kilo';
-      args = ['run', `${sysPromptText.trim()}\n\nRequest: ${message}`];
+      args = ['run'];
+      useStdin = true;
+      stdinPayload = `${sysPromptText.trim()}\n\nRequest: ${message}`;
     } else {
       return reject(new Error(`Unsupported engine: ${engine}`));
     }
@@ -155,7 +160,7 @@ export function streamAgentCli({
 
     onSpawn?.(child);
 
-    if (useStdin) child.stdin.write(message);
+    if (useStdin) child.stdin.write(stdinPayload);
     child.stdin.end();
 
     let fullText = '';

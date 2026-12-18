@@ -57,7 +57,7 @@ fn main() {
                     if let Some(mut c) = guard.take() {
                         let _ = c.kill();
                     }
-                }
+                };
             }
         })
         .run(tauri::generate_context!())
