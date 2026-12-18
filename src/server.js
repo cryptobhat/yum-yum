@@ -179,13 +179,15 @@ async function hasCmd(name) {
 }
 
 app.get('/api/setup', async (_req, res) => {
-  const [chrome, ffmpeg, python, claude, agy, codex] = await Promise.all([
+  const [chrome, ffmpeg, python, claude, agy, codex, opencode, kilo] = await Promise.all([
     checkChromeCdp(runtimeConfig.chromeCdpUrl),
     hasCmd('ffmpeg'),
     hasCmd('python'),
     hasCmd('claude'),
     hasCmd('agy'),
-    hasCmd('codex')
+    hasCmd('codex'),
+    hasCmd('opencode'),
+    hasCmd('kilo')
   ]);
   res.json({
     node: process.version,
@@ -195,6 +197,8 @@ app.get('/api/setup', async (_req, res) => {
     claude,
     agy,
     codex,
+    opencode,
+    kilo,
     chromeCdp: chrome.connected,
     sarvamSet: Boolean(runtimeConfig.sarvamApiKey),
     openrouterSet: Boolean(runtimeConfig.openrouterApiKey),

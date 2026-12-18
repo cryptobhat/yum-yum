@@ -703,6 +703,8 @@ export default function App() {
               ['Claude Code CLI', setupInfo.claude, setupInfo.claude ? 'Ready' : 'Not installed'],
               ['Antigravity CLI (agy)', setupInfo.agy, setupInfo.agy ? 'Ready' : 'Not installed'],
               ['Codex CLI', setupInfo.codex, setupInfo.codex ? 'Ready' : 'Not installed'],
+              ['OpenCode CLI (Free AI)', setupInfo.opencode, setupInfo.opencode ? 'Ready' : 'Not installed'],
+              ['Kilo Code CLI (Free AI)', setupInfo.kilo, setupInfo.kilo ? 'Ready' : 'Not installed'],
               ['Chrome CDP (Flow / ChatGPT / Sarvam / Gnani)', setupInfo.chromeCdp, setupInfo.chromeCdp ? 'Connected' : 'Click Connect Chrome']
             ].map(([label, ok, detail]) => (
               <div key={label} className="ax-card" style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
