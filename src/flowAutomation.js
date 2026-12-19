@@ -74,7 +74,7 @@ export async function ensureChromeCdp(cdpUrl = DEFAULT_CDP_URL, startUrl = DEFAU
  * 4. Automatically clicks Generate / Submit
  * 5. Watches for the generated <video> and auto-downloads it into workspace/assets/
  */
-export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_URL, flowUrl = DEFAULT_FLOW_URL }) {
+export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_URL, flowUrl = DEFAULT_FLOW_URL, referenceImages = [] }) {
   const status = await ensureChromeCdp(cdpUrl, flowUrl);
   if (!status.connected) {
     return {
@@ -124,6 +124,23 @@ export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_UR
 
     let promptFilled = false;
     let submitted = false;
+    // Character reference images (ingredients) keep faces consistent across shots — best effort,
+    // Flow's UI changes often, so failure here never blocks generation.
+    let referencesAttached = 0;
+    if (referenceImages.length) {
+      try {
+        for (const label of ['Ingredients', 'Add ingredient', 'Add image', 'Upload']) {
+          const b = page.getByRole('button', { name: new RegExp(label, 'i') }).first();
+          if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await page.waitForTimeout(600); break; }
+        }
+        const input = page.locator('input[type="file"]').first();
+        if (await input.count()) {
+          await input.setInputFiles(referenceImages.slice(0, 3));
+          referencesAttached = Math.min(3, referenceImages.length);
+          await page.waitForTimeout(2500);
+        }
+      } catch {}
+    }
     if (prompt && prompt.trim()) {
       const selectors = [
         'textarea[placeholder*="prompt" i]',
@@ -173,10 +190,10 @@ export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_UR
 
     await fs.mkdir(assetsDir, { recursive: true });
 
-    // Watch for a newly generated video element (up to 75s) and auto-save it to workspace/assets/
+    // Watch for a newly generated video element (Veo usually needs 1-4 min) and auto-save it to workspace/assets/
     let savedFile = null;
     if (submitted) {
-      const deadline = Date.now() + 75000;
+      const deadline = Date.now() + Number(process.env.FLOW_WAIT_MS || 300000);
       while (Date.now() < deadline) {
         await page.waitForTimeout(3000);
         const count = await page.locator('video[src]').count().catch(() => 0);
@@ -211,6 +228,7 @@ export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_UR
         ok: true,
         url: page.url(),
         savedFile,
+        referencesAttached,
         message: `Generated and automatically saved Google Flow video to ${savedFile}!`
       };
     }
@@ -220,8 +238,9 @@ export async function runGoogleFlow({ prompt, assetsDir, cdpUrl = DEFAULT_CDP_UR
       url: page.url(),
       promptFilled,
       submitted,
+      referencesAttached,
       message: submitted
-        ? `Submitted your prompt to Google Flow in Studio Chrome ("${prompt}"). It is still rendering in Flow — once ready, download and drop it into Files (or ask me to check again).`
+        ? 'Submitted to Google Flow; it is still rendering. Check again shortly or drop the clip into Files.'
         : `Opened Google Flow in Studio Chrome (${page.url()}). Paste your prompt if needed: "${prompt || ''}"`
     };
   } catch (err) {

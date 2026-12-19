@@ -15,7 +15,7 @@ User Prompt (10 MB Native Rust Tauri Desktop App / Web UI)
   Agent Runner (Claude / Gemini / Codex / OpenCode / Kilo / DeepSeek / Kimi / GLM)
         │
         ├──► Creative Studio MCP (engine/mcp/creative.mjs)
-        │      • 292 On-Demand Video, 3D, Cartoon & Motion Skills (skills/*/SKILL.md)
+        │      • 297 On-Demand Video, 3D, Cartoon & Motion Skills (skills/*/SKILL.md)
         │      • HyperFrames Parallel Renderer (--workers + --experimental-fast-capture)
         │      • FFmpeg GPU Encoding (Intel QSV h264_qsv + CPU fallback)
         │      • Whisper Word-Level Transcription (engine/transcribe.py)
@@ -38,7 +38,7 @@ User Prompt (10 MB Native Rust Tauri Desktop App / Web UI)
 
 - **10 MB Native Rust (Tauri v2) Desktop App:** Zero Electron bloat, instant startup using Windows WebView2.
 - **Bring Any AI (Including Free Models):** Works with **Claude Code**, **Antigravity (`agy`)**, **Codex**, **OpenCode CLI (Free AI)**, **Kilo Code CLI (Free AI)**, **DeepSeek**, **Kimi**, **GLM**, and **OpenRouter**.
-- **292 Built-in Skills (`skills/`):**
+- **297 Built-in Skills (`skills/`)**, including `flow-director`, `character-bible`, `expressive-voiceover`, `shot-list-planner` and `continuity-qc`:
   - **Product & Ads:** `brand-kit`, `device-mockups`, `hook-ab-variants`, `before-after-compare`, `testimonial-proof`, `broll-storyboard`, `thumbnail-cover`, `indian-regional-ads`, `ad-promo`, `ad-director`, `ugc-creator`, `explainer-producer`, `screen-tutorial`, `changelog-video`, `video-shotcraft`, `brand-guardian`, `copy-agent`, `competitor-research`
   - **3D, Cartoon & Explainers:** `ai-3d-animator` (Three.js + Blender, 14 style bibles: Pixar, clay, cartoon, low-poly, voxel, cel-shading), `motion-design` (LottieFiles Disney 12 principles), `manim-composer`, `manimce-best-practices`, `manimgl-best-practices`
   - **HyperFrames & Motion Blocks:** `hyperframes`, `hyperframes-motion`, `motion-doctrine`, `cut-the-curve`, `seam-craft`, `oversized-cursor`, `captions-overlay`, `reverse-any-video`, `style-sampling`, `media-use`, plus 200+ ready-to-use `hf-*` motion registry blocks
@@ -47,6 +47,19 @@ User Prompt (10 MB Native Rust Tauri Desktop App / Web UI)
 - **Fast Local Rendering:** Parallel HyperFrames workers, Chrome fast-capture, `draft` / `standard` / `delivery` quality presets, and FFmpeg GPU encoding (`h264_qsv`).
 
 ---
+
+## Edit Modes, Consistency, Voice & Renders
+
+- **Auto edit / Ask permission** (toggle in the job bar): *Auto edit* applies changes immediately. *Ask permission* first shows a short plan (the agent is read-only in this mode) with **Approve & run** / **Change plan** buttons.
+- **Quiet, fast chat:** the agent receives the canvas, assets, story bible and lessons with every request, so it skips the discovery steps. Narration between tool calls is hidden; you only see a one-line result.
+- **Story bible (per project):** characters (look + wardrobe), visual style, setting and voice are saved once in `projects/<id>/story-bible.json` and reused for every Google Flow clip (`generate_flow_video`), image and voiceover. Flow prompts are built from it with strict "only these characters, no text/extras/morphing" rules. Every prompt sent is logged in `flow-prompts.jsonl`.
+- **Expressive voiceover:** `generate_vo_expressive` picks a Sarvam **bulbul:v4-flash** style persona (devotional, ads, dramatic stories, reels, warm…) for the mood and language. It records each emotion-tagged beat with its own pace, pitch and loudness, adds natural pauses and normalises loudness. Set `engine: elevenlabs` to use ElevenLabs v3 emotion tags instead.
+- **Renders folder:** every render is also copied to `Downloads/YumYum/<Project Name>/<file>_<timestamp>.mp4` (change it with `YUMYUM_EXPORT_DIR`). Use the **Open folder** buttons to open it.
+- **Undo history:** the last 30 versions of each composition are kept, and Undo steps back through them.
+- **Security:** the server listens on `127.0.0.1` only. Agent file and ffmpeg tools are locked to the project folder.
+
+### Building the desktop exe (Windows, gnullvm toolchain)
+`llvm-mingw`'s `bin` folder must be on `PATH` (for `windres`), then run `npm run build:exe`. Rebuild the UI with `npm run build:web`.
 
 ## Quick Start
 
@@ -94,8 +107,7 @@ yum-yum/
 │   ├── transcribe.py          # Word-level audio transcription
 │   └── mcp/
 │       ├── creative.mjs       # HyperFrames, FFmpeg/GPU, VO, SFX & Skills MCP server
-│       └── mcp-config.json    # MCP server registry (creative-studio + deskdive)
-├── skills/            # 292 modular SKILL.md playbooks & HyperFrames blocks
+├── skills/            # 297 modular SKILL.md playbooks & HyperFrames blocks
 ├── web/               # React + Vite frontend source
 └── public/            # Built frontend assets
 ```

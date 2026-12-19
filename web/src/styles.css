@@ -315,3 +315,26 @@ html, body, #root {
 }
 .ax-viewport.vertical { width: auto; height: 100%; max-height: 700px; aspect-ratio: 9 / 16; }
 .ax-viewport iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
+
+/* Auto edit / Ask permission toggle */
+.ax-seg {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.ax-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: 500 12.5px var(--font);
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ax-seg-btn:hover { color: var(--text); background: var(--surface-hover); }
+.ax-seg-btn.active { background: var(--accent-soft); color: var(--accent-hover); }
+.ax-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { CREATIVE_TOOLS, executeCreativeTool } from './mcp/creative.mjs';
+import { buildProjectContext, wrapRequest } from './context.mjs';
+
+const READ_ONLY = new Set(['read_composition', 'list_assets', 'ffmpeg_probe', 'list_skills', 'use_skill', 'get_story_bible', 'analyze_audio', 'transcribe_audio', 'search_google', 'search_pinterest']);
 
 export const DIRECT_PROVIDERS = {
   deepseek: {
@@ -78,6 +81,7 @@ const TOOLS = [
 export async function runDirectApi({
   provider,
   tier = 'eco',
+  mode = 'auto',
   apiKey,
   message,
   history = [],
@@ -99,10 +103,12 @@ export async function runDirectApi({
   ]);
   const sysPrompt = `${baseSysPrompt.trim()}\n\nDirect composition tools available: read_composition, patch_composition, write_composition (plus all MCP tools listed above).\n\n${lessonsText.trim()}`.trim();
 
+  const context = await buildProjectContext(projectDir, { mode });
+  const tools = mode === 'ask' ? TOOLS.filter((t) => READ_ONLY.has(t.function.name)) : TOOLS;
   const messages = [
     { role: 'system', content: sysPrompt },
     ...history.slice(-10).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.text || '') })),
-    { role: 'user', content: message }
+    { role: 'user', content: wrapRequest(context, message) }
   ];
 
   let compositionUpdated = false;
@@ -112,7 +118,7 @@ export async function runDirectApi({
   for (let step = 0; step < 16; step++) {
     if (signal?.aborted) {
       const stopMsg = 'Stopped.';
-      onEvent?.({ type: 'delta', text: stopMsg });
+      onEvent?.({ type: 'final', text: stopMsg });
       return { reply: stopMsg, toolsUsed, compositionUpdated, rendered };
     }
 
@@ -126,7 +132,7 @@ export async function runDirectApi({
       body: JSON.stringify({
         model: preset.models[tier] || preset.models.eco,
         messages,
-        tools: TOOLS,
+        tools,
         temperature: 0.4
       })
     });
@@ -141,8 +147,8 @@ export async function runDirectApi({
     if (!msg) break;
 
     if (!msg.tool_calls || msg.tool_calls.length === 0) {
-      const reply = (msg.content || (compositionUpdated ? 'Updated the video preview.' : 'Done.')).trim();
-      onEvent?.({ type: 'delta', text: reply });
+      const reply = (msg.content || (compositionUpdated ? 'Updated the preview.' : 'Done.')).trim();
+      onEvent?.({ type: 'final', text: reply });
       return { reply, toolsUsed, compositionUpdated, rendered };
     }
 
@@ -151,6 +157,10 @@ export async function runDirectApi({
     for (const tc of msg.tool_calls) {
       if (signal?.aborted) break;
       const name = tc.function?.name || 'unknown';
+      if (mode === 'ask' && !READ_ONLY.has(name)) {
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ ok: false, error: 'ASK-PERMISSION mode: read-only. Reply with the plan instead.' }) });
+        continue;
+      }
       toolsUsed.push(name);
       onEvent?.({ type: 'tool', name });
 
@@ -169,8 +179,11 @@ export async function runDirectApi({
           out = { html: await fs.readFile(htmlPath, 'utf8') };
         } else if (name === 'patch_composition') {
           const cur = await fs.readFile(htmlPath, 'utf8');
-          if (!cur.includes(args.find)) {
+          const hits = args.find ? cur.split(args.find).length - 1 : 0;
+          if (hits === 0) {
             out = { ok: false, error: 'Target text not found in workspace/index.html' };
+          } else if (hits > 1) {
+            out = { ok: false, error: `Target text occurs ${hits} times; include more surrounding text so it is unique.` };
           } else {
             await fs.writeFile(htmlPath, cur.replace(args.find, args.replace), 'utf8');
             compositionUpdated = true;
@@ -202,8 +215,8 @@ export async function runDirectApi({
   }
 
   const fallbackReply = compositionUpdated
-    ? 'Finished applying your edits and updated the preview.'
-    : 'Completed the requested steps.';
-  onEvent?.({ type: 'delta', text: fallbackReply });
+    ? 'Updated the preview.'
+    : 'Done.';
+  onEvent?.({ type: 'final', text: fallbackReply });
   return { reply: fallbackReply, toolsUsed, compositionUpdated, rendered };
 }

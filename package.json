@@ -2,39 +2,16 @@
   "name": "gemini-video-studio",
   "version": "1.0.0",
   "type": "module",
-  "main": "electron/main.cjs",
-  "description": "Prompt-driven local video studio powered by HyperFrames, FFmpeg, MCP, and Astryx",
+  "description": "YumYum: prompt-driven local AI video studio (HyperFrames + FFmpeg + MCP)",
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "desktop": "src-tauri\\target\\release\\yumyum.exe",
     "build:exe": "cargo build --release --manifest-path src-tauri/Cargo.toml",
-    "render": "npx hyperframes render workspace/index.html --output output/video.mp4"
-  },
-  "build": {
-    "appId": "com.cryptobhat.yumyum",
-    "productName": "YumYum",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "electron/**/*",
-      "src/**/*",
-      "engine/**/*",
-      "skills/**/*",
-      "public/**/*",
-      "workspace/index.html",
-      "package.json"
-    ],
-    "win": {
-      "icon": "electron/icon.png",
-      "target": [
-        "portable"
-      ]
-    }
+    "render": "npx hyperframes render workspace/index.html --output output/video.mp4",
+    "build:web": "cd web && npx vite build"
   },
   "dependencies": {
-    "@google/genai": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

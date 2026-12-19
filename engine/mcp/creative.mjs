@@ -8,8 +8,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { chromium } from 'playwright-core';
-import { runGoogleFlow, runChatGptImage, runSarvamVo, runGnaniVo } from '../../src/flowAutomation.js';
+import { resolveInside, readEnvKey } from '../util.mjs';
+import { renderComposition } from '../render.mjs';
+import { generateExpressiveVo, rankPersonas, normalizeMood } from '../voice.mjs';
+import { loadBible, updateBible, buildFlowPrompt, buildImagePrompt } from '../storyBible.mjs';
+
+// Lazy so the MCP server starts fast (Playwright is only needed for browser tools / HTML QC)
+let _flow;
+const flow = async () => (_flow ||= await import('../../src/flowAutomation.js'));
+let _chromium;
+const getChromium = async () => (_chromium ||= (await import('playwright-core')).chromium);
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,118 +43,139 @@ function makeSafeSlug(raw, maxLen = 24) {
   return cleaned || `clip_${Date.now().toString(36).slice(-5)}`;
 }
 
-async function readEnvKey(studioRoot, envName) {
-  if (process.env[envName]?.trim()) return process.env[envName].trim();
-  try {
-    const raw = await fs.readFile(path.join(studioRoot, '.env'), 'utf8');
-    const m = raw.match(new RegExp(`^${envName}=(.+)$`, 'm'));
-    return m ? m[1].trim() : '';
-  } catch {
-    return '';
-  }
+/** Kept for compatibility: plain text -> expressive VO (mood-aware persona, beats, pauses). */
+export async function sarvamTtsToWav({ studioRoot = DEFAULT_STUDIO_ROOT, text, outPath, speaker, languageCode = 'en-IN', mood = 'neutral', gender }) {
+  return generateExpressiveVo({ studioRoot, script: text, outPath, speaker, languageCode, mood, gender, engine: 'sarvam' });
 }
 
-function splitSarvamChunks(text, maxLen = 450) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return [];
-  const sentences = clean.match(/[^.!?]+[.!?]*\s*/g) || [clean];
-  const chunks = [];
-  let cur = '';
-  for (const s of sentences) {
-    if ((cur + s).length <= maxLen) {
-      cur += s;
-    } else {
-      if (cur.trim()) chunks.push(cur.trim());
-      if (s.length > maxLen) {
-        for (let i = 0; i < s.length; i += maxLen) {
-          const piece = s.slice(i, i + maxLen).trim();
-          if (piece) chunks.push(piece);
-        }
-        cur = '';
-      } else {
-        cur = s;
+async function voFromArgs({ studioRoot, projectDir, args, outPath, engine }) {
+  const bible = await loadBible(projectDir);
+  const v = bible.voice || {};
+  const info = await generateExpressiveVo({
+    studioRoot,
+    script: args.script || args.text,
+    beats: args.beats,
+    outPath,
+    mood: args.mood || v.mood || 'neutral',
+    languageCode: args.languageCode || v.languageCode || 'en-IN',
+    gender: args.gender || v.gender,
+    speaker: args.speaker || v.speaker,
+    codeMixed: Boolean(args.codeMixed ?? v.codeMixed),
+    engine: engine || args.engine || v.engine || 'auto'
+  });
+  // Lock the voice into the bible the first time so every later VO in this project sounds the same
+  if (!v.speaker) {
+    await updateBible(projectDir, {
+      voice: {
+        engine: info.engine,
+        speaker: info.speaker,
+        mood: args.mood || v.mood || info.mood,
+        languageCode: args.languageCode || v.languageCode || 'en-IN',
+        ...(args.gender ? { gender: args.gender } : {})
       }
-    }
+    }).catch(() => {});
   }
-  if (cur.trim()) chunks.push(cur.trim());
-  return chunks;
-}
-
-export async function sarvamTtsToWav({ studioRoot = DEFAULT_STUDIO_ROOT, text, outPath, speaker = 'priya', languageCode = 'en-IN', pace = 1.0 }) {
-  const apiKey = await readEnvKey(studioRoot, 'SARVAM_API_KEY');
-  if (!apiKey) return null;
-  const chunks = splitSarvamChunks(text, 450);
-  if (!chunks.length) throw new Error('Empty text for Sarvam TTS');
-
-  const safeSpeaker = VALID_SARVAM_V3_SPEAKERS.includes(String(speaker || '').toLowerCase())
-    ? String(speaker).toLowerCase()
-    : 'priya';
-
-  const partFiles = [];
-  for (let i = 0; i < chunks.length; i++) {
-    const res = await fetch('https://api.sarvam.ai/text-to-speech', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'api-subscription-key': apiKey
-      },
-      body: JSON.stringify({
-        inputs: [chunks[i]],
-        target_language_code: languageCode || 'en-IN',
-        speaker: safeSpeaker,
-        model: 'bulbul:v3',
-        pace: Math.max(0.5, Math.min(2.0, Number(pace) || 1.0))
-      })
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Sarvam TTS API ${res.status}: ${errText.slice(0, 220)}`);
-    }
-    const data = await res.json();
-    const b64 = data?.audios?.[0];
-    if (!b64) throw new Error('Sarvam TTS API returned no audio');
-    const wavBuf = Buffer.from(b64, 'base64');
-    if (chunks.length === 1) {
-      await fs.writeFile(outPath, wavBuf);
-      return { provider: 'sarvam', model: 'bulbul:v3', speaker: safeSpeaker, languageCode: languageCode || 'en-IN' };
-    }
-    const partPath = `${outPath}.part${i}.wav`;
-    await fs.writeFile(partPath, wavBuf);
-    partFiles.push(partPath);
-  }
-
-  const listPath = `${outPath}.concat.txt`;
-  await fs.writeFile(listPath, partFiles.map((p) => `file '${p.replace(/\\/g, '/')}'`).join('\n'), 'utf8');
-  try {
-    await execFileAsync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', outPath], { timeout: 60000 });
-  } finally {
-    await fs.unlink(listPath).catch(() => {});
-    for (const p of partFiles) await fs.unlink(p).catch(() => {});
-  }
-  return { provider: 'sarvam', model: 'bulbul:v3', speaker: safeSpeaker, languageCode: languageCode || 'en-IN' };
+  return info;
 }
 
 export const CREATIVE_TOOLS = [
   {
-    name: 'generate_talking_head',
-    description: 'Open Google Flow in the user logged-in Chrome browser (via CDP) and fill a prompt to generate a talking head or AI video clip.',
+    name: 'set_story_bible',
+    description: 'Create/update the project story bible: the locked descriptions of characters, visual style, setting and voice that EVERY Flow clip, image and VO reuses automatically for consistency. Call this yourself (never ask the user) before the first AI visual or VO. Characters merge by name; only given fields change.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Detailed prompt for Google Flow video/talking-head generation' }
+        characters: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Short unique name used in every shot (e.g. "Ravi")' },
+              role: { type: 'string', description: 'e.g. narrator, customer, priest' },
+              look: { type: 'string', description: 'Very specific, permanent physical description: age, gender, ethnicity/skin tone, face shape, eyes, hair (style+colour), facial hair, build, height, distinguishing marks' },
+              wardrobe: { type: 'string', description: 'Exact outfit with colours/fabrics/accessories (stays the same in every shot unless the story changes it)' },
+              voice: { type: 'string', description: 'How they sound (pitch, tone, accent) — used for dialogue' },
+              refImage: { type: 'string', description: 'Optional reference image filename in workspace/assets/ (uploaded to Flow as an ingredient when possible)' },
+              remove: { type: 'boolean', description: 'true to delete this character' }
+            },
+            required: ['name']
+          }
+        },
+        style: {
+          type: 'object',
+          description: 'Visual style locked for all shots',
+          properties: {
+            look: { type: 'string', description: 'e.g. "photoreal cinematic, shot on ARRI Alexa" or "3D Pixar-style animation"' },
+            lighting: { type: 'string' },
+            palette: { type: 'string' },
+            camera: { type: 'string', description: 'lens / film stock / depth of field' },
+            texture: { type: 'string' },
+            aspect: { type: 'string', description: '9:16 vertical or 16:9 horizontal' }
+          }
+        },
+        setting: { type: 'string', description: 'Default world/location/time period' },
+        voice: {
+          type: 'object',
+          description: 'Default VO voice for the project',
+          properties: {
+            mood: { type: 'string', description: 'devotional, ads, emotional, dramatic, energetic, warm, calm, explainer, story, documentary, news, suspense, kids, romantic' },
+            languageCode: { type: 'string', description: 'hi-IN, en-IN, kn-IN, ta-IN, te-IN, mr-IN, bn-IN, gu-IN, pa-IN, ml-IN, od-IN' },
+            gender: { type: 'string', description: 'male or female' },
+            speaker: { type: 'string', description: 'Exact Sarvam v4 persona id (e.g. shubh_hi_devotional) — leave empty to auto-pick' },
+            engine: { type: 'string', description: 'auto, sarvam or elevenlabs' }
+          }
+        },
+        negatives: { type: 'array', items: { type: 'string' }, description: 'Extra things that must never appear' }
+      }
+    }
+  },
+  {
+    name: 'get_story_bible',
+    description: 'Read the full project story bible (characters, style, setting, voice).',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'generate_flow_video',
+    description: 'Generate an AI video clip in Google Flow (Veo) with a detailed, consistent prompt built automatically from the story bible + this shot (characters are described identically every time, extras/text/morphing are forbidden). Describe ONE shot per call. Downloads the clip into workspace/assets/.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        characters: { type: 'array', items: { type: 'string' }, description: 'Names from the story bible that appear in this shot ([] for none)' },
+        scene: { type: 'string', description: 'Where/when: location, time of day, weather, background details' },
+        action: { type: 'string', description: 'What happens, beat by beat, in concrete visual terms' },
+        camera: { type: 'string', description: 'Shot size + angle + movement, e.g. "slow dolly-in from medium to close-up, eye level, 35mm"' },
+        dialogue: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              character: { type: 'string' },
+              line: { type: 'string', description: 'Exact words (keep each line short, ~8s max)' },
+              emotion: { type: 'string', description: 'e.g. warm and hopeful, firm, whispering' },
+              language: { type: 'string', description: 'e.g. Hindi, Kannada, English' }
+            },
+            required: ['line']
+          }
+        },
+        mood: { type: 'string' },
+        audio: { type: 'string', description: 'Ambient sound / SFX (default: natural ambience, no music)' },
+        durationSec: { type: 'number', description: 'Target length (Flow clips are ~8s)' },
+        extra: { type: 'string', description: 'Any extra shot-specific detail' }
       },
-      required: ['prompt']
+      required: ['action']
     }
   },
   {
     name: 'generate_image',
-    description: 'Open ChatGPT web in the user logged-in Chrome browser (via CDP) and submit an image generation prompt using their existing subscription.',
+    description: 'Generate an image in ChatGPT web (Studio Chrome). The prompt is built from the story bible so characters and style match the videos.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Detailed image generation prompt for ChatGPT' }
-      },
-      required: ['prompt']
+        subject: { type: 'string', description: 'What the image shows' },
+        characters: { type: 'array', items: { type: 'string' }, description: 'Story-bible character names in the image' },
+        composition: { type: 'string', description: 'Framing, angle, layout' },
+        prompt: { type: 'string', description: 'Optional extra detail appended to the built prompt' }
+      }
     }
   },
   {
@@ -214,15 +243,34 @@ export const CREATIVE_TOOLS = [
     }
   },
   {
+    name: 'generate_vo_expressive',
+    description: 'PRIMARY voiceover tool. Emotional, modulated VO (not robotic): picks a Sarvam bulbul:v4-flash style persona for the mood + language (or ElevenLabs v3 when engine=elevenlabs), synthesises each beat with its own emotion, adds natural pauses and loudness-normalises. Write the script as short beats, one per line, each starting with an emotion tag: [warm] [happy] [excited] [energetic] [urgent] [serious] [deep] [devotional] [emotional] [sad] [soft] [whisper] [calm] [dramatic] [confident] [curious]; add [pause 0.6] for breaths. The project voice in the story bible is reused automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'Beat-per-line script with emotion tags, e.g. "[curious] Ever wondered why...\n[warm] Because every morning matters. [pause 0.5]\n[confident] Try it today."' },
+        mood: { type: 'string', description: 'Overall mood for voice choice: devotional, ads, emotional, dramatic, energetic, warm, calm, explainer, story, documentary, news, suspense, kids, romantic' },
+        languageCode: { type: 'string', description: 'hi-IN, en-IN, kn-IN, ta-IN, te-IN, mr-IN, bn-IN, gu-IN, pa-IN (default from bible, else en-IN)' },
+        gender: { type: 'string', description: 'male or female' },
+        codeMixed: { type: 'boolean', description: 'true for Hinglish scripts' },
+        speaker: { type: 'string', description: 'Optional exact persona (e.g. shubh_hi_devotional, simran_en_ads)' },
+        engine: { type: 'string', enum: ['auto', 'sarvam', 'elevenlabs'] },
+        filename: { type: 'string', description: 'Output WAV name in workspace/assets/ (default vo.wav)' }
+      },
+      required: ['script']
+    }
+  },
+  {
     name: 'generate_vo_sarvam',
-    description: 'Generate natural Indian/English voiceover audio (WAV) directly via Sarvam AI bulbul:v3 REST API when SARVAM_API_KEY is configured (falls back to Studio Chrome if no API key).',
+    description: 'Voiceover via Sarvam (same expressive engine as generate_vo_expressive; accepts plain text or beat script).',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: 'Voiceover script text (English, Hindi, Kannada, Tamil, Telugu, etc.)' },
-        speaker: { type: 'string', description: 'Sarvam bulbul:v3 speaker (default: priya; e.g. aditya, kavya, kabir, shreya, dev, ritu, rohan, simran, ashutosh)' },
+        mood: { type: 'string', description: 'devotional, ads, emotional, dramatic, energetic, warm, calm, explainer, story...' },
+        gender: { type: 'string', description: 'male or female' },
+        speaker: { type: 'string', description: 'Optional Sarvam persona (v4 id like shubh_hi_devotional, or short name like shubh)' },
         languageCode: { type: 'string', description: 'Language code (default: en-IN; e.g. kn-IN, hi-IN, ta-IN, te-IN)' },
-        pace: { type: 'number', description: 'Speech pace 0.5 to 2.0 (default: 1.0)' },
         filename: { type: 'string', description: 'Output filename inside workspace/assets/ (default: sarvam_vo.wav)' }
       },
       required: ['text']
@@ -239,17 +287,19 @@ export const CREATIVE_TOOLS = [
   },
   {
     name: 'generate_vo_versions',
-    description: 'Generate 4 distinct Sarvam AI (bulbul:v3) voiceover versions tailored to the video purpose/brand tone so the user can audition and pick the best voice. Pass 4 suitable speakers from: priya, aditya, kavya, kabir, shreya, dev, ritu, rohan, simran, ashutosh, neha, rahul, pooja, amit, ishita, ratan, varun, manan, sumit, roopa, aayan, shubh, advait, anand, tanya, tarun.',
+    description: 'Generate 4 expressive VO versions with the 4 best-fitting Sarvam v4 style personas for the mood/language/gender, for the user to audition. Only use when the user asks for voice options.',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: 'Voiceover script text' },
         prefix: { type: 'string', description: 'Filename prefix (default: vo)' },
         languageCode: { type: 'string', description: 'Language code (default: en-IN; e.g. kn-IN, hi-IN, ta-IN)' },
+        mood: { type: 'string' },
+        gender: { type: 'string' },
         speakers: {
           type: 'array',
           items: { type: 'string' },
-          description: '4 Sarvam bulbul:v3 speakers chosen smartly for the brand/prompt (e.g. ["priya","aditya","kavya","kabir"])'
+          description: 'Optional exact personas; otherwise the best 4 for the mood are picked'
         }
       },
       required: ['text']
@@ -365,15 +415,15 @@ export const CREATIVE_TOOLS = [
   },
   {
     name: 'generate_tts',
-    description: 'Generate voiceover audio (WAV) into workspace/assets/. Automatically uses Sarvam AI bulbul:v3 when SARVAM_API_KEY is set (falls back to Windows Speech only if no API key).',
+    description: 'Generate voiceover audio (WAV) into workspace/assets/ (expressive Sarvam/ElevenLabs engine; Windows Speech only if no key). Prefer generate_vo_expressive.',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: 'Spoken script text' },
         filename: { type: 'string', description: 'Output filename (default: voiceover.wav)' },
-        speaker: { type: 'string', description: 'Sarvam bulbul:v3 speaker (default: priya)' },
-        languageCode: { type: 'string', description: 'Language code (default: en-IN; e.g. kn-IN, hi-IN)' },
-        rate: { type: 'number', description: 'Speech rate adjustment from -5 (slower) to +5 (faster), default 0' }
+        mood: { type: 'string' },
+        speaker: { type: 'string', description: 'Optional Sarvam persona' },
+        languageCode: { type: 'string', description: 'Language code (default: en-IN; e.g. kn-IN, hi-IN)' }
       },
       required: ['text']
     }
@@ -385,11 +435,12 @@ export const CREATIVE_TOOLS = [
   },
   {
     name: 'save_lesson',
-    description: 'Save a concise 1-line learned preference or mistake fix to engine/lessons.md whenever the user corrects you or states a permanent style preference, so YumYum improves across all future jobs.',
+    description: 'Save a 1-line learned preference or mistake fix whenever the user corrects you or states a lasting preference. scope "project" = only this video/brand (e.g. this ad\'s voice tone); "global" = every future job.',
     inputSchema: {
       type: 'object',
       properties: {
-        rule: { type: 'string', description: 'Short 1-line rule to remember permanently (max 160 chars)' }
+        rule: { type: 'string', description: 'Short 1-line rule (max 300 chars)' },
+        scope: { type: 'string', enum: ['project', 'global'], description: 'Default: project' }
       },
       required: ['rule']
     }
@@ -433,6 +484,7 @@ async function captureHtmlFrames({ htmlPath, framesDir, maxF }) {
   const stamp = Date.now().toString(36).slice(-3);
 
   const executablePath = await findSystemBrowserExe();
+  const chromium = await getChromium();
   const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   try {
     const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: 0.5 });
@@ -476,58 +528,60 @@ export async function executeCreativeTool({
   const OUTPUT_DIR = path.join(PROJECT_ROOT, 'output');
   const SKILLS_DIR = path.join(studioRoot, 'skills');
   const YTDLP_BIN = path.join(studioRoot, 'tools', 'yt-dlp.exe');
+  const inProj = (p, label) => resolveInside(PROJECT_ROOT, p, label);
 
-  if (name === 'generate_talking_head') {
-    return await runGoogleFlow({ prompt: args.prompt, assetsDir: ASSETS_DIR, cdpUrl });
+  if (name === 'set_story_bible') {
+    const bible = await updateBible(PROJECT_ROOT, args);
+    return { ok: true, characters: bible.characters.map((c) => c.name), style: bible.style, voice: bible.voice };
+  }
+  if (name === 'get_story_bible') {
+    return { ok: true, bible: await loadBible(PROJECT_ROOT) };
+  }
+  if (name === 'generate_flow_video' || name === 'generate_talking_head') {
+    const bible = await loadBible(PROJECT_ROOT);
+    let built;
+    if (name === 'generate_talking_head' && args.prompt && !args.action) {
+      // legacy raw prompt: still wrap it with the locked style/characters/negatives
+      built = buildFlowPrompt(bible, { action: args.prompt });
+    } else {
+      built = buildFlowPrompt(bible, args);
+    }
+    if (built.missingCharacters.length) {
+      return { ok: false, error: `Characters not in story bible: ${built.missingCharacters.join(', ')}. Add them with set_story_bible first (detailed look + wardrobe), then retry.` };
+    }
+    const refPaths = [];
+    for (const r of built.refImages) {
+      try {
+        const abs = resolveInside(ASSETS_DIR, path.basename(r));
+        await fs.access(abs);
+        refPaths.push(abs);
+      } catch {}
+    }
+    await fs.appendFile(
+      path.join(PROJECT_ROOT, 'flow-prompts.jsonl'),
+      JSON.stringify({ ts: new Date().toISOString(), shot: args, prompt: built.prompt }) + '\n',
+      'utf8'
+    ).catch(() => {});
+    const { runGoogleFlow } = await flow();
+    const res = await runGoogleFlow({ prompt: built.prompt, assetsDir: ASSETS_DIR, cdpUrl, referenceImages: refPaths });
+    return { ...res, promptUsed: built.prompt, characters: built.characters };
   }
   if (name === 'generate_image') {
-    return await runChatGptImage({ prompt: args.prompt, cdpUrl });
+    const bible = await loadBible(PROJECT_ROOT);
+    const prompt = buildImagePrompt(bible, { subject: args.subject || '', characters: args.characters, composition: args.composition || '', extra: args.prompt || '' });
+    const { runChatGptImage } = await flow();
+    return { ...(await runChatGptImage({ prompt, cdpUrl })), promptUsed: prompt };
+  }
+  if (name === 'generate_vo_expressive') {
+    await fs.mkdir(ASSETS_DIR, { recursive: true });
+    const safeName = (args.filename || 'vo.wav').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const outPath = path.join(ASSETS_DIR, safeName.toLowerCase().endsWith('.wav') ? safeName : `${safeName}.wav`);
+    const info = await voFromArgs({ studioRoot, projectDir: PROJECT_ROOT, args, outPath });
+    return { ...info, filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
   }
   if (name === 'render_hyperframes') {
-    const safeName = (args.filename || 'video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const quality = ['draft', 'standard', 'looks', 'delivery'].includes(args.quality) ? args.quality : 'standard';
-    const autoWorkers = Math.min(6, Math.max(2, (os.cpus()?.length || 4) - 2));
-    const workers = Number.isInteger(args.workers) && args.workers >= 1 ? Math.min(8, args.workers) : autoWorkers;
-    await fs.mkdir(OUTPUT_DIR, { recursive: true });
-    const rawPath = path.join(OUTPUT_DIR, `_raw_${safeName}`);
-    const outPath = path.join(OUTPUT_DIR, safeName);
-    const hfFontsBin = path.join(studioRoot, 'node_modules', 'hyperframes', 'bin', 'hyperframes-localize-fonts.mjs');
-    const hfBin = path.join(studioRoot, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
-    const htmlText = await fs.readFile(path.join(WORKSPACE_DIR, 'index.html'), 'utf8').catch(() => '');
-    if (htmlText.includes('fonts.googleapis.com')) {
-      await execFileAsync('node', [hfFontsBin, WORKSPACE_DIR], { cwd: studioRoot, timeout: 30000 }).catch(() => {});
-    }
-    await execFileAsync(
-      'node',
-      [hfBin, 'render', WORKSPACE_DIR, '--output', rawPath, '--quality', quality, '--workers', String(workers), '--experimental-fast-capture'],
-      { cwd: studioRoot, timeout: 180000 }
-    );
-    try {
-      await execFileAsync('ffmpeg', ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', outPath], { cwd: studioRoot, timeout: 60000 });
-    } catch {
-      try {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-i', rawPath, '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-pix_fmt', 'nv12', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-          { cwd: studioRoot, timeout: 120000 }
-        );
-      } catch {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-          { cwd: studioRoot, timeout: 120000 }
-        );
-      }
-    }
-    await fs.rm(rawPath, { force: true }).catch(() => {});
-    const st = await fs.stat(outPath).catch(() => ({ size: 0 }));
-    let durationSec = null;
-    try {
-      const { stdout } = await execFileAsync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', outPath], { timeout: 15000 });
-      const d = Number(stdout.trim());
-      if (Number.isFinite(d)) durationSec = Number(d.toFixed(2));
-    } catch {}
-    return { ok: true, file: safeName, sizeKB: Math.round(st.size / 1024), durationSec };
+    const r = await renderComposition({ projectDir: PROJECT_ROOT, studioRoot, filename: args.filename, quality: args.quality, workers: args.workers });
+    return { ok: true, file: r.file, sizeKB: r.sizeKB, durationSec: r.durationSec, savedTo: r.exportPath };
   }
   if (name === 'generate_vo_sarvam') {
     const apiKey = await readEnvKey(studioRoot, 'SARVAM_API_KEY');
@@ -535,58 +589,37 @@ export async function executeCreativeTool({
       await fs.mkdir(ASSETS_DIR, { recursive: true });
       const safeName = (args.filename || 'sarvam_vo.wav').replace(/[^a-zA-Z0-9._-]/g, '_');
       const outPath = path.join(ASSETS_DIR, safeName.endsWith('.wav') ? safeName : `${safeName}.wav`);
-      const info = await sarvamTtsToWav({
-        studioRoot,
-        text: args.text,
-        outPath,
-        speaker: args.speaker || 'priya',
-        languageCode: args.languageCode || 'en-IN',
-        pace: args.pace || 1.0
-      });
-      return { ok: true, ...info, filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
+      const info = await voFromArgs({ studioRoot, projectDir: PROJECT_ROOT, args, outPath, engine: 'sarvam' });
+      return { ...info, filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
     }
+    const { runSarvamVo } = await flow();
     return await runSarvamVo({ text: args.text, cdpUrl });
   }
   if (name === 'generate_vo_gnani') {
+    const { runGnaniVo } = await flow();
     return await runGnaniVo({ text: args.text, cdpUrl });
   }
   if (name === 'generate_vo_versions') {
     await fs.mkdir(ASSETS_DIR, { recursive: true });
     const prefix = (args.prefix || 'vo').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const apiKey = await readEnvKey(studioRoot, 'SARVAM_API_KEY');
-    const requested = Array.isArray(args.speakers)
-      ? args.speakers.map((s) => String(s).toLowerCase().trim()).filter((s) => VALID_SARVAM_V3_SPEAKERS.includes(s))
-      : [];
-    const chosenSpeakers = [...new Set([...requested, 'priya', 'aditya', 'kavya', 'kabir'])].slice(0, 4);
-    const paceMap = { priya: 1.0, aditya: 1.0, kavya: 1.04, kabir: 1.02, shreya: 1.02, dev: 0.98, ritu: 1.0, rohan: 1.05 };
-    const variants = chosenSpeakers.map((spk, idx) => ({
-      tag: spk,
-      rate: idx % 3 === 0 ? 0 : idx % 3 === 1 ? 2 : -2,
-      pace: paceMap[spk] || 1.0,
-      speaker: spk
-    }));
-    const files = await Promise.all(variants.map(async (v) => {
-      const fname = `${prefix}_${v.tag}.wav`;
+    const bible = await loadBible(PROJECT_ROOT);
+    const mood = args.mood || bible.voice?.mood || 'neutral';
+    const languageCode = args.languageCode || bible.voice?.languageCode || 'en-IN';
+    const gender = args.gender || bible.voice?.gender;
+    const requested = Array.isArray(args.speakers) ? args.speakers.map(String) : [];
+    const ranked = rankPersonas({ mood, languageCode, gender });
+    const speakers = [...new Set([...requested, ...ranked])].slice(0, 4);
+    const results = await Promise.all(speakers.map(async (spk) => {
+      const fname = `${prefix}_${spk}.wav`;
       const outPath = path.join(ASSETS_DIR, fname);
-      if (apiKey) {
-        await sarvamTtsToWav({ studioRoot, text: args.text, outPath, speaker: v.speaker, languageCode: args.languageCode || 'en-IN', pace: v.pace });
-      } else {
-        const psScript = `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = ${v.rate}; $s.SetOutputToWaveFile($env:TTS_OUT); $s.Speak($env:TTS_TEXT); $s.Dispose()`;
-        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], {
-          env: { ...process.env, TTS_OUT: outPath, TTS_TEXT: String(args.text || '') },
-          timeout: 60000
-        });
+      try {
+        const info = await generateExpressiveVo({ studioRoot, script: args.script || args.text, outPath, mood, languageCode, gender, speaker: spk, engine: 'sarvam' });
+        return { file: `./assets/${fname}`, speaker: info.speaker, model: info.model };
+      } catch (e) {
+        return { speaker: spk, error: e.message };
       }
-      return `./assets/${fname}`;
     }));
-    return {
-      ok: true,
-      provider: apiKey ? 'sarvam' : 'windows-sapi',
-      model: apiKey ? 'bulbul:v3' : 'sapi',
-      speakers: chosenSpeakers,
-      versions: files,
-      note: `Generated 4 voice options (${chosenSpeakers.join(', ')}) tailored to the brief. User can audition all 4 in the Files tab and pick the best fit.`
-    };
+    return { ok: results.some((r) => r.file), mood: normalizeMood(mood), versions: results };
   }
   if (name === 'generate_sfx') {
     await fs.mkdir(ASSETS_DIR, { recursive: true });
@@ -743,7 +776,7 @@ export async function executeCreativeTool({
     };
   }
   if (name === 'analyze_video_frames') {
-    const target = path.resolve(PROJECT_ROOT, args.filePath || 'workspace/index.html');
+    const target = inProj(args.filePath || 'workspace/index.html');
     const framesDir = path.join(ASSETS_DIR, 'frames');
     await fs.mkdir(framesDir, { recursive: true });
     const maxF = Math.max(2, Math.min(8, Number(args.maxFrames || 6)));
@@ -769,7 +802,7 @@ export async function executeCreativeTool({
     return { ok: true, durationSec: Number(dur.toFixed(2)), frames: extracted };
   }
   if (name === 'transcribe_audio') {
-    const target = path.resolve(PROJECT_ROOT, args.filePath);
+    const target = inProj(args.filePath);
     const script = path.join(studioRoot, 'engine', 'transcribe.py');
     const { stdout } = await execFileAsync(
       'python',
@@ -779,7 +812,7 @@ export async function executeCreativeTool({
     return JSON.parse(stdout);
   }
   if (name === 'analyze_audio') {
-    const target = path.resolve(PROJECT_ROOT, args.filePath);
+    const target = inProj(args.filePath);
     const { stdout: probeOut } = await execFileAsync(
       'ffprobe',
       ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', target],
@@ -811,29 +844,20 @@ export async function executeCreativeTool({
     await fs.mkdir(ASSETS_DIR, { recursive: true });
     const safeName = (args.filename || 'voiceover.wav').replace(/[^a-zA-Z0-9._-]/g, '_');
     const outPath = path.join(ASSETS_DIR, safeName.endsWith('.wav') ? safeName : `${safeName}.wav`);
-    const apiKey = await readEnvKey(studioRoot, 'SARVAM_API_KEY');
-    if (apiKey) {
-      const pace = Number.isFinite(args.rate) ? Math.max(0.7, Math.min(1.5, 1 + args.rate * 0.08)) : 1.0;
-      const info = await sarvamTtsToWav({
-        studioRoot,
-        text: args.text,
-        outPath,
-        speaker: args.speaker || 'priya',
-        languageCode: args.languageCode || 'en-IN',
-        pace
-      });
-      return { ok: true, ...info, filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
+    const hasKey = (await readEnvKey(studioRoot, 'SARVAM_API_KEY')) || (await readEnvKey(studioRoot, 'ELEVENLABS_API_KEY'));
+    if (hasKey) {
+      const info = await voFromArgs({ studioRoot, projectDir: PROJECT_ROOT, args, outPath });
+      return { ...info, filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
     }
-    const rate = Number.isFinite(args.rate) ? Math.max(-5, Math.min(5, Math.round(args.rate))) : 0;
-    const psScript = `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = ${rate}; $s.SetOutputToWaveFile($env:TTS_OUT); $s.Speak($env:TTS_TEXT); $s.Dispose()`;
+    const psScript = `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile($env:TTS_OUT); $s.Speak($env:TTS_TEXT); $s.Dispose()`;
     await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], {
       env: { ...process.env, TTS_OUT: outPath, TTS_TEXT: String(args.text || '') },
       timeout: 60000
     });
-    return { ok: true, provider: 'windows-sapi', filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
+    return { ok: true, provider: 'windows-sapi', warning: 'Robotic fallback: add a Sarvam or ElevenLabs key for natural VO.', filename: path.basename(outPath), assetPath: `./assets/${path.basename(outPath)}` };
   }
   if (name === 'ffmpeg_probe') {
-    const target = path.resolve(PROJECT_ROOT, args.filePath);
+    const target = inProj(args.filePath);
     const { stdout } = await execFileAsync(
       'ffprobe',
       ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', target],
@@ -850,8 +874,8 @@ export async function executeCreativeTool({
     };
   }
   if (name === 'color_grade_video') {
-    const inp = path.resolve(PROJECT_ROOT, args.inputPath);
-    const out = path.resolve(PROJECT_ROOT, args.outputPath || 'workspace/assets/graded.mp4');
+    const inp = inProj(args.inputPath);
+    const out = inProj(args.outputPath || 'workspace/assets/graded.mp4');
     await fs.mkdir(path.dirname(out), { recursive: true });
     const rawVf = String(args.vf || 'natural_fix').trim();
     const vf = COLOR_GRADE_PRESETS[rawVf.toLowerCase()] || rawVf;
@@ -865,7 +889,7 @@ export async function executeCreativeTool({
   if (name === 'auto_mix_audio') {
     const hasVideo = Boolean(args.videoPath);
     const defaultOut = hasVideo ? 'output/video_final.mp4' : 'workspace/assets/mix.mp3';
-    const out = path.resolve(PROJECT_ROOT, args.outputPath || defaultOut);
+    const out = inProj(args.outputPath || defaultOut);
     await fs.mkdir(path.dirname(out), { recursive: true });
 
     const inputs = ['-y'];
@@ -873,14 +897,14 @@ export async function executeCreativeTool({
     let mapAudio = '';
 
     if (hasVideo) {
-      inputs.push('-i', path.resolve(PROJECT_ROOT, args.videoPath));
+      inputs.push('-i', inProj(args.videoPath));
     }
     const voIdx = hasVideo ? 1 : 0;
     const bgmIdx = hasVideo ? (args.voicePath ? 2 : 1) : (args.voicePath ? 1 : 0);
 
     if (args.voicePath && args.bgmPath) {
-      inputs.push('-i', path.resolve(PROJECT_ROOT, args.voicePath));
-      inputs.push('-stream_loop', '-1', '-i', path.resolve(PROJECT_ROOT, args.bgmPath));
+      inputs.push('-i', inProj(args.voicePath));
+      inputs.push('-stream_loop', '-1', '-i', inProj(args.bgmPath));
       if (hasVideo) {
         // Pad VO with silence so BGM swells cleanly through the video outro without cutting video short
         filter = [
@@ -899,11 +923,11 @@ export async function executeCreativeTool({
       }
       mapAudio = '[aout]';
     } else if (args.voicePath) {
-      inputs.push('-i', path.resolve(PROJECT_ROOT, args.voicePath));
+      inputs.push('-i', inProj(args.voicePath));
       filter = `[${voIdx}:a]loudnorm=I=-13:TP=-1.5:LRA=9[aout]`;
       mapAudio = '[aout]';
     } else if (args.bgmPath) {
-      inputs.push('-stream_loop', '-1', '-i', path.resolve(PROJECT_ROOT, args.bgmPath));
+      inputs.push('-stream_loop', '-1', '-i', inProj(args.bgmPath));
       filter = `[${bgmIdx}:a]volume=0.28,loudnorm=I=-16:TP=-1.5:LRA=11[aout]`;
       mapAudio = '[aout]';
     } else if (!hasVideo) {
@@ -934,6 +958,14 @@ export async function executeCreativeTool({
     const outArg = ffArgs[ffArgs.length - 1] || '';
     const outBase = path.basename(outArg).toLowerCase();
     const isConcat = ffArgs.some((a) => a === 'concat' || a.includes('concat='));
+    for (let i = 0; i < ffArgs.length; i++) {
+      const a = ffArgs[i];
+      const isInput = ffArgs[i - 1] === '-i' && ffArgs[i - 2] !== 'lavfi';
+      const isOutput = i === ffArgs.length - 1 && !a.startsWith('-');
+      if ((isInput || isOutput) && !/^(https?:|pipe:|anullsrc|color=|sine=|aevalsrc)/i.test(a) && !a.includes('=')) {
+        inProj(a, isOutput ? 'ffmpeg output' : 'ffmpeg input');
+      }
+    }
 
     // Guardrail: block re-stitching/concatenating ANY output file onto itself
     if (isConcat && outBase && /\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(outBase)) {
@@ -945,7 +977,7 @@ export async function executeCreativeTool({
       if (!selfRef) {
         for (const inp of inputArgs) {
           if (/\.txt$/i.test(inp)) {
-            const listTxt = await fs.readFile(path.resolve(PROJECT_ROOT, inp), 'utf8').catch(() => '');
+            const listTxt = await fs.readFile(inProj(inp), 'utf8').catch(() => '');
             if (listTxt.toLowerCase().includes(outBase)) { selfRef = true; break; }
           }
         }
@@ -962,7 +994,7 @@ export async function executeCreativeTool({
       try {
         const { stdout: durOut } = await execFileAsync(
           'ffprobe',
-          ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path.resolve(PROJECT_ROOT, outArg)],
+          ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inProj(outArg)],
           { cwd: PROJECT_ROOT, timeout: 15000 }
         );
         const d = Number(durOut.trim());
@@ -983,15 +1015,17 @@ export async function executeCreativeTool({
     return { assets, outputs };
   }
   if (name === 'save_lesson') {
-    const lessonsPath = path.join(studioRoot, 'engine', 'lessons.md');
-    const rule = String(args.rule || '').replace(/\r?\n/g, ' ').trim().slice(0, 160);
+    const scope = args.scope === 'global' ? 'global' : 'project';
+    const lessonsPath = scope === 'global' ? path.join(studioRoot, 'engine', 'lessons.md') : path.join(PROJECT_ROOT, 'lessons.md');
+    const rule = String(args.rule || '').replace(/\r?\n/g, ' ').trim().slice(0, 300);
     if (rule) {
-      const existing = await fs.readFile(lessonsPath, 'utf8').catch(() => '# YumYum Learned Taste & Rules (Auto-Updated)\n');
+      const header = scope === 'global' ? '# YumYum Learned Taste & Rules (Auto-Updated)\n' : '# Project lessons\n';
+      const existing = await fs.readFile(lessonsPath, 'utf8').catch(() => header);
       if (!existing.includes(rule)) {
         await fs.writeFile(lessonsPath, `${existing.trimEnd()}\n- ${rule}\n`, 'utf8');
       }
     }
-    return { ok: true, saved: rule };
+    return { ok: true, saved: rule, scope };
   }
   if (name === 'list_skills') {
     await fs.mkdir(SKILLS_DIR, { recursive: true });

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   checkChromeCdp,
@@ -26,6 +26,9 @@ import {
 } from './projects.js';
 import { streamAgentCli } from '../engine/agentRunner.mjs';
 import { runDirectApi, DIRECT_PROVIDERS } from '../engine/directApiRunner.mjs';
+import { renderComposition } from '../engine/render.mjs';
+import { exportRoot, windowsSafeName } from '../engine/util.mjs';
+import { loadBible, updateBible } from '../engine/storyBible.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,8 +50,44 @@ const runtimeConfig = {
   falApiKey: process.env.FAL_API_KEY || '',
   sarvamApiKey: process.env.SARVAM_API_KEY || '',
   elevenlabsApiKey: process.env.ELEVENLABS_API_KEY || '',
-  metaAdLibraryToken: process.env.META_AD_LIBRARY_TOKEN || ''
+  metaAdLibraryToken: process.env.META_AD_LIBRARY_TOKEN || '',
+  exportDir: process.env.YUMYUM_EXPORT_DIR || ''
 };
+
+/** Kill a process and everything it started (agent CLIs spawn MCP servers, ffmpeg, browsers...). */
+function killTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  } else {
+    try { child.kill('SIGKILL'); } catch {}
+  }
+}
+
+function stopProjectRun(id) {
+  let stopped = false;
+  const child = activeChildren.get(id);
+  if (child) { killTree(child); activeChildren.delete(id); stopped = true; }
+  const ac = activeAborts.get(id);
+  if (ac) { try { ac.abort(); } catch {} activeAborts.delete(id); stopped = true; }
+  return stopped;
+}
+
+// ---- Undo history: snapshot index.html before every agent edit (keeps the last 30) ----
+const HISTORY_MAX = 30;
+async function snapshotComposition(paths) {
+  const histDir = path.join(paths.dir, '.history');
+  await fs.mkdir(histDir, { recursive: true });
+  const cur = await fs.readFile(paths.htmlPath, 'utf8').catch(() => null);
+  if (cur === null) return;
+  const files = (await fs.readdir(histDir).catch(() => [])).filter((f) => f.endsWith('.html')).sort();
+  const latest = files.length ? await fs.readFile(path.join(histDir, files[files.length - 1]), 'utf8').catch(() => '') : null;
+  if (latest === cur) return;
+  await fs.writeFile(path.join(histDir, `${Date.now()}.html`), cur, 'utf8');
+  for (const old of files.slice(0, Math.max(0, files.length + 1 - HISTORY_MAX))) {
+    await fs.rm(path.join(histDir, old), { force: true }).catch(() => {});
+  }
+}
 
 async function preAnalyzeMedia(assetsDir, filename) {
   if (!/\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(filename)) return;
@@ -115,51 +154,6 @@ const upload = multer({
     }
   })
 });
-
-async function renderProjectMp4(projectPaths, filename = 'video.mp4', quality = 'standard') {
-  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const safeQuality = ['draft', 'standard', 'looks', 'delivery'].includes(quality) ? quality : 'standard';
-  const workers = Math.min(6, Math.max(2, (os.cpus()?.length || 4) - 2));
-  await fs.mkdir(projectPaths.outputDir, { recursive: true });
-  const rawPath = path.join(projectPaths.outputDir, `_raw_${safeName}`);
-  const outPath = path.join(projectPaths.outputDir, safeName);
-  const hfFontsBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes-localize-fonts.mjs');
-  const hfBin = path.join(STUDIO_ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs');
-  // Localize Google Fonts only if index.html actually uses them
-  const htmlText = await fs.readFile(path.join(projectPaths.workspaceDir, 'index.html'), 'utf8').catch(() => '');
-  if (htmlText.includes('fonts.googleapis.com')) {
-    await execFileAsync('node', [hfFontsBin, projectPaths.workspaceDir], { cwd: STUDIO_ROOT, timeout: 30000 }).catch(() => {});
-  }
-  await execFileAsync(
-    'node',
-    [hfBin, 'render', projectPaths.workspaceDir, '--output', rawPath, '--quality', safeQuality, '--workers', String(workers), '--experimental-fast-capture'],
-    { cwd: STUDIO_ROOT, timeout: 180000 }
-  );
-  // Fast remux with faststart (zero re-encode overhead when already H.264); fallback to Intel QSV GPU encode, then ultrafast CPU
-  try {
-    await execFileAsync(
-      'ffmpeg',
-      ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', outPath],
-      { cwd: STUDIO_ROOT, timeout: 60000 }
-    );
-  } catch {
-    try {
-      await execFileAsync(
-        'ffmpeg',
-        ['-y', '-i', rawPath, '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-pix_fmt', 'nv12', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-        { cwd: STUDIO_ROOT, timeout: 120000 }
-      );
-    } catch {
-      await execFileAsync(
-        'ffmpeg',
-        ['-y', '-i', rawPath, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', outPath],
-        { cwd: STUDIO_ROOT, timeout: 120000 }
-      );
-    }
-  }
-  await fs.rm(rawPath, { force: true }).catch(() => {});
-  return { ok: true, outputUrl: `/projects/${projectPaths.id}/output/${safeName}`, outPath };
-}
 
 app.get('/api/status', async (_req, res) => {
   const [chrome, projects] = await Promise.all([
@@ -249,7 +243,8 @@ app.get('/api/settings', (_req, res) => {
     sarvamSet: Boolean(runtimeConfig.sarvamApiKey),
     elevenlabsSet: Boolean(runtimeConfig.elevenlabsApiKey),
     metaAdLibrarySet: Boolean(runtimeConfig.metaAdLibraryToken),
-    chromeCdpUrl: runtimeConfig.chromeCdpUrl
+    chromeCdpUrl: runtimeConfig.chromeCdpUrl,
+    exportDir: exportRoot()
   });
 });
 
@@ -267,40 +262,42 @@ app.post('/api/settings', async (req, res) => {
   };
   for (const k of Object.keys(map)) {
     if (typeof b[k] === 'string' && b[k].trim()) {
-      runtimeConfig[k] = b[k].trim();
+      runtimeConfig[k] = b[k].replace(/[\r\n]/g, '').trim();
       process.env[map[k]] = runtimeConfig[k];
     }
   }
   if (typeof b.chromeCdpUrl === 'string' && b.chromeCdpUrl.trim()) {
-    runtimeConfig.chromeCdpUrl = b.chromeCdpUrl.trim();
+    runtimeConfig.chromeCdpUrl = b.chromeCdpUrl.replace(/[\r\n]/g, '').trim();
     process.env.CHROME_CDP_URL = runtimeConfig.chromeCdpUrl;
   }
 
-  const lines = [
-    `CHROME_CDP_URL=${runtimeConfig.chromeCdpUrl}`,
-    `GOOGLE_FLOW_URL=${runtimeConfig.flowUrl}`,
-    ...Object.entries(map).map(([k, envName]) => `${envName}=${runtimeConfig[k]}`),
-    `PORT=${process.env.PORT || 3456}`
-  ];
-  await fs.writeFile(ENV_PATH, lines.join('\n') + '\n', 'utf8');
+  if (typeof b.exportDir === 'string') {
+    runtimeConfig.exportDir = b.exportDir.replace(/[\r\n]/g, '').trim();
+    process.env.YUMYUM_EXPORT_DIR = runtimeConfig.exportDir;
+  }
+  const updates = {
+    CHROME_CDP_URL: runtimeConfig.chromeCdpUrl,
+    GOOGLE_FLOW_URL: runtimeConfig.flowUrl,
+    YUMYUM_EXPORT_DIR: runtimeConfig.exportDir,
+    ...Object.fromEntries(Object.entries(map).map(([k, envName]) => [envName, runtimeConfig[k]]))
+  };
+  const existing = await fs.readFile(ENV_PATH, 'utf8').catch(() => '');
+  const seen = new Set();
+  const out = existing.split(/\r?\n/).filter((l, i, arr) => !(i === arr.length - 1 && l === '')).map((line) => {
+    const m = line.match(/^([A-Z0-9_]+)=/);
+    if (!m || !(m[1] in updates)) return line;
+    seen.add(m[1]);
+    return `${m[1]}=${String(updates[m[1]] ?? '').replace(/[\r\n]/g, '')}`;
+  });
+  for (const [k, v] of Object.entries(updates)) {
+    if (!seen.has(k) && v) out.push(`${k}=${String(v).replace(/[\r\n]/g, '')}`);
+  }
+  await fs.writeFile(ENV_PATH, out.join('\n') + '\n', 'utf8');
   res.json({ ok: true });
 });
 
 app.post('/api/projects/:id/cancel', (req, res) => {
-  let cancelled = false;
-  const child = activeChildren.get(req.params.id);
-  if (child) {
-    try { child.kill(); } catch {}
-    activeChildren.delete(req.params.id);
-    cancelled = true;
-  }
-  const ac = activeAborts.get(req.params.id);
-  if (ac) {
-    try { ac.abort(); } catch {}
-    activeAborts.delete(req.params.id);
-    cancelled = true;
-  }
-  res.json({ ok: true, cancelled });
+  res.json({ ok: true, cancelled: stopProjectRun(req.params.id) });
 });
 
 app.get('/api/projects/:id', async (req, res) => {
@@ -328,10 +325,7 @@ app.delete('/api/projects/:id', async (req, res) => {
   if (req.params.id === 'default') {
     return res.status(400).json({ error: 'Cannot delete default project' });
   }
-  const child = activeChildren.get(req.params.id);
-  if (child) { try { child.kill(); } catch {} activeChildren.delete(req.params.id); }
-  const ac = activeAborts.get(req.params.id);
-  if (ac) { try { ac.abort(); } catch {} activeAborts.delete(req.params.id); }
+  stopProjectRun(req.params.id);
   await deleteProject(STUDIO_ROOT, req.params.id);
   res.json({ ok: true });
 });
@@ -358,8 +352,8 @@ app.post('/api/projects/:id/upload', upload.single('file'), async (req, res) => 
 app.post('/api/projects/:id/render', async (req, res) => {
   try {
     const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
-    const result = await renderProjectMp4(paths, req.body?.filename || 'video.mp4');
-    res.json(result);
+    const r = await renderComposition({ projectDir: paths.dir, studioRoot: STUDIO_ROOT, filename: req.body?.filename || 'video.mp4', quality: req.body?.quality });
+    res.json({ ok: true, outputUrl: `/projects/${paths.id}/output/${r.file}`, exportPath: r.exportPath, sizeKB: r.sizeKB, durationSec: r.durationSec });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -367,14 +361,53 @@ app.post('/api/projects/:id/render', async (req, res) => {
 
 app.post('/api/projects/:id/undo', async (req, res) => {
   const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
-  const prevPath = path.join(paths.workspaceDir, 'index.prev.html');
-  try {
-    const prev = await fs.readFile(prevPath, 'utf8');
+  const histDir = path.join(paths.dir, '.history');
+  const cur = await fs.readFile(paths.htmlPath, 'utf8').catch(() => '');
+  const files = (await fs.readdir(histDir).catch(() => [])).filter((f) => f.endsWith('.html')).sort();
+  // legacy single restore point
+  if (!files.length) {
+    const prev = await fs.readFile(path.join(paths.workspaceDir, 'index.prev.html'), 'utf8').catch(() => null);
+    if (prev === null) return res.status(400).json({ error: 'Nothing to undo yet.' });
     await fs.writeFile(paths.htmlPath, prev, 'utf8');
-    res.json({ ok: true, aspectRatio: detectAspect(prev) });
-  } catch {
-    res.status(400).json({ error: 'No previous version to restore yet.' });
+    return res.json({ ok: true, aspectRatio: detectAspect(prev), remaining: 0 });
   }
+  while (files.length) {
+    const f = files.pop();
+    const fp = path.join(histDir, f);
+    const snap = await fs.readFile(fp, 'utf8').catch(() => null);
+    await fs.rm(fp, { force: true }).catch(() => {});
+    if (snap !== null && snap !== cur) {
+      await fs.writeFile(paths.htmlPath, snap, 'utf8');
+      return res.json({ ok: true, aspectRatio: detectAspect(snap), remaining: files.length });
+    }
+  }
+  res.status(400).json({ error: 'Nothing to undo yet.' });
+});
+
+// ---- Story bible (characters / style / voice locked per project) ----
+app.get('/api/projects/:id/bible', async (req, res) => {
+  const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
+  res.json({ bible: await loadBible(paths.dir) });
+});
+
+app.post('/api/projects/:id/bible', async (req, res) => {
+  const { paths } = await ensureProject(STUDIO_ROOT, req.params.id);
+  res.json({ bible: await updateBible(paths.dir, req.body || {}) });
+});
+
+// ---- Export folder (~/Downloads/YumYum by default) ----
+app.get('/api/exports', (_req, res) => res.json({ exportDir: exportRoot() }));
+
+app.post('/api/exports/open', async (req, res) => {
+  let dir = exportRoot();
+  if (req.body?.projectName) {
+    const sub = path.join(dir, windowsSafeName(req.body.projectName));
+    if (await fs.stat(sub).then((st) => st.isDirectory()).catch(() => false)) dir = sub;
+  }
+  await fs.mkdir(dir, { recursive: true });
+  const opener = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  spawn(opener, [dir], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+  res.json({ ok: true, exportDir: dir });
 });
 
 app.post('/api/projects/:id/pins', async (req, res) => {
@@ -386,13 +419,16 @@ app.post('/api/projects/:id/pins', async (req, res) => {
 
 app.post('/api/projects/:id/chat/stream', async (req, res) => {
   const { message, engine = 'claude', tier = 'eco' } = req.body || {};
+  const mode = req.body?.mode === 'ask' ? 'ask' : 'auto';
   if (!message || !message.trim()) return res.status(400).json({ error: 'Message is required' });
 
   const { paths, meta } = await ensureProject(STUDIO_ROOT, req.params.id);
   const text = message.trim();
 
-  // Save a restore point before every agent edit so Undo always works
-  await fs.copyFile(paths.htmlPath, path.join(paths.workspaceDir, 'index.prev.html')).catch(() => {});
+  // One run per project: a new prompt replaces the old run
+  stopProjectRun(paths.id);
+  // Restore point before every agent edit so Undo can step back through history
+  if (mode === 'auto') await snapshotComposition(paths).catch(() => {});
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -401,16 +437,20 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
   });
 
   let closed = false;
-  req.on('close', () => {
+  let finished = false;
+  res.on('close', () => {
     closed = true;
+    // Tab closed / request aborted mid-run: stop the agent instead of letting it burn tokens unseen
+    if (!finished) stopProjectRun(paths.id);
   });
+  const heartbeat = setInterval(() => { if (!closed) { try { res.write(': ping\n\n'); } catch {} } }, 15000);
   const send = (payload) => {
     if (closed || res.writableEnded) return;
     try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch {}
   };
 
   try {
-    meta.messages.push({ role: 'user', text, ts: Date.now() });
+    meta.messages.push({ role: 'user', text, mode, ts: Date.now() });
     await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
 
     if (engine === 'gemini-web') {
@@ -436,6 +476,8 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
         await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
         send({ type: 'done', compositionUpdated: false, renderedUrl: null });
       }
+      finished = true;
+      clearInterval(heartbeat);
       return res.end();
     }
 
@@ -448,6 +490,7 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
         directRes = await runDirectApi({
           provider: engine,
           tier,
+          mode,
           apiKey,
           message: text,
           history: meta.messages.slice(0, -1),
@@ -458,9 +501,9 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
           onEvent: (evt) => send(evt)
         });
       } finally {
-        activeAborts.delete(paths.id);
+        if (activeAborts.get(paths.id) === ac) activeAborts.delete(paths.id);
       }
-      meta.messages.push({ role: 'assistant', text: directRes.reply, tools: directRes.toolsUsed, ts: Date.now() });
+      meta.messages.push({ role: 'assistant', text: directRes.reply, tools: directRes.toolsUsed, plan: mode === 'ask', ts: Date.now() });
       await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
       const updatedHtml = await fs.readFile(paths.htmlPath, 'utf8').catch(() => '');
       send({
@@ -469,24 +512,30 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
         aspectRatio: detectAspect(updatedHtml),
         renderedUrl: directRes.rendered ? `/projects/${paths.id}/output/video.mp4` : null
       });
+      finished = true;
+      clearInterval(heartbeat);
       return res.end();
     }
 
+    let myChild = null;
     const result = await streamAgentCli({
       engine,
       tier,
+      mode,
       message: text,
       projectDir: paths.dir,
       studioRoot: STUDIO_ROOT,
-      sessionId: meta.sessionId,
+      sessionId: meta.sessionIds?.[engine] || null,
       providerConfig: runtimeConfig,
-      onSpawn: (child) => activeChildren.set(paths.id, child),
+      onSpawn: (child) => { myChild = child; activeChildren.set(paths.id, child); },
       onEvent: (evt) => send(evt)
     });
-    activeChildren.delete(paths.id);
+    if (activeChildren.get(paths.id) === myChild) activeChildren.delete(paths.id);
 
-    if (result.sessionId) meta.sessionId = result.sessionId;
-    meta.messages.push({ role: 'assistant', text: result.reply, tools: result.toolsUsed, ts: Date.now() });
+    if (result.sessionId) {
+      meta.sessionIds = { ...(meta.sessionIds || {}), [engine]: result.sessionId };
+    }
+    meta.messages.push({ role: 'assistant', text: result.reply, tools: result.toolsUsed, plan: mode === 'ask', ts: Date.now() });
     await saveProjectMeta(STUDIO_ROOT, paths.id, meta);
 
     const updatedHtml = await fs.readFile(paths.htmlPath, 'utf8').catch(() => '');
@@ -499,6 +548,8 @@ app.post('/api/projects/:id/chat/stream', async (req, res) => {
   } catch (err) {
     send({ type: 'error', message: err.message });
   } finally {
+    finished = true;
+    clearInterval(heartbeat);
     res.end();
   }
 });
@@ -543,6 +594,8 @@ app.post('/api/chatgpt/image', async (req, res) => {
 });
 
 const PORT = Number(process.env.PORT || 3456);
-app.listen(PORT, () => {
-  console.log(`\n  Video Studio running at http://localhost:${PORT}\n`);
+// Localhost only: this server can run agents with full file access, so never expose it to the LAN
+const HOST = process.env.HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
+  console.log(`\n  YumYum running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}  (renders also saved to ${exportRoot()})\n`);
 });

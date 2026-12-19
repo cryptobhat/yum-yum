@@ -74,8 +74,35 @@ const TOOL_LABELS = {
   render_mp4: 'Rendering MP4',
   search_pinterest: 'Searching Pinterest',
   search_google: 'Searching web',
-  research_competitor_ads: 'Researching competitor Meta ads'
+  research_competitor_ads: 'Researching competitor Meta ads',
+  set_story_bible: 'Locking characters & style',
+  get_story_bible: 'Reading story bible',
+  generate_flow_video: 'Generating clip in Flow',
+  generate_vo_expressive: 'Recording expressive voiceover'
 };
+
+const MODES = [
+  ['auto', 'Auto edit', 'Makes the changes right away'],
+  ['ask', 'Ask permission', 'Shows a plan first; runs only after you approve']
+];
+
+function ModeToggle({ mode, setMode }) {
+  return (
+    <div className="ax-seg" role="radiogroup" aria-label="Edit mode">
+      {MODES.map(([v, label, tip]) => (
+        <button
+          key={v}
+          type="button"
+          role="radio"
+          aria-checked={mode === v}
+          title={tip}
+          className={`ax-seg-btn ${mode === v ? 'active' : ''}`}
+          onClick={() => setMode(v)}
+        >{label}</button>
+      ))}
+    </div>
+  );
+}
 
 function friendlyTool(name) {
   const clean = String(name || '').replace(/^mcp__[^_]+__/, '');
@@ -93,6 +120,8 @@ export default function App() {
   const [homeFiles, setHomeFiles] = useState([]); // { file, url }
   const [engine, setEngine] = useState(() => localStorage.getItem('yumyum_engine') || 'agy');
   const [tier, setTier] = useState(() => localStorage.getItem('yumyum_tier') || 'eco');
+  const [mode, setMode] = useState(() => localStorage.getItem('yumyum_mode') || 'auto');
+  const [exportDir, setExportDir] = useState('');
   const [newJobName, setNewJobName] = useState('');
   const [showNewJobInput, setShowNewJobInput] = useState(false);
   const [connectStatus, setConnectStatus] = useState('');
@@ -162,6 +191,22 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('yumyum_tier', tier);
   }, [tier]);
+
+  useEffect(() => {
+    localStorage.setItem('yumyum_mode', mode);
+  }, [mode]);
+
+  useEffect(() => {
+    fetch('/api/exports').then((r) => r.json()).then((d) => setExportDir(d.exportDir || '')).catch(() => {});
+  }, []);
+
+  function openExports(projectName) {
+    fetch('/api/exports/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectName })
+    }).catch(() => {});
+  }
 
   useEffect(() => {
     if (!previewReady || !isPlaying || jobTab !== 'preview' || screen !== 'job') return;
@@ -322,8 +367,9 @@ export default function App() {
     if (prompt) sendPrompt(prompt, res.project.id);
   }
 
-  async function sendPrompt(overrideText, targetJobId) {
+  async function sendPrompt(overrideText, targetJobId, modeOverride) {
     const jobId = targetJobId || activeJob?.id;
+    const runMode = modeOverride || mode;
     const text = (overrideText ?? chatInput).trim();
     if (!text || !jobId) return;
     if (overrideText === undefined) setChatInput('');
@@ -335,13 +381,17 @@ export default function App() {
     }
 
     setBusyJobs((b) => ({ ...b, [jobId]: true }));
-    setMessages((m) => [...m, { role: 'user', text }, { role: 'assistant', text: '', tools: [] }]);
+    setMessages((m) => [
+      ...m.map((x) => (x.plan ? { ...x, planDone: true } : x)),
+      { role: 'user', text, mode: runMode },
+      { role: 'assistant', text: '', tools: [] }
+    ]);
 
     try {
       const res = await fetch(`/api/projects/${jobId}/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, engine, tier })
+        body: JSON.stringify({ message: text, engine, tier, mode: runMode })
       });
       if (!res.ok || !res.body) {
         const errTxt = await res.text().catch(() => `HTTP ${res.status}`);
@@ -366,6 +416,19 @@ export default function App() {
               const copy = [...prev];
               const last = copy[copy.length - 1];
               copy[copy.length - 1] = { ...last, text: (last.text || '') + evt.text };
+              return copy;
+            });
+          } else if (evt.type === 'reset') {
+            // narration before a tool call: hide it, only the final answer stays
+            setMessages((prev) => {
+              const copy = [...prev];
+              copy[copy.length - 1] = { ...copy[copy.length - 1], text: '' };
+              return copy;
+            });
+          } else if (evt.type === 'final') {
+            setMessages((prev) => {
+              const copy = [...prev];
+              copy[copy.length - 1] = { ...copy[copy.length - 1], text: evt.text || '', plan: runMode === 'ask' };
               return copy;
             });
           } else if (evt.type === 'tool') {
@@ -410,6 +473,10 @@ export default function App() {
     }
   }
 
+  function approvePlan(planText) {
+    sendPrompt(`Approved. Execute this plan now, end to end, without asking anything:\n${planText}`, undefined, 'auto');
+  }
+
   async function uploadToJob(files) {
     if (!activeJob) return;
     const added = [];
@@ -432,8 +499,9 @@ export default function App() {
     try {
       const r = await fetch(`/api/projects/${activeJob.id}/render`, { method: 'POST' }).then((x) => x.json());
       if (r.error) throw new Error(r.error);
-      await openJob(activeJob.id);
+      await refreshActiveJobFiles(activeJob.id);
       setJobTab('renders');
+      if (r.exportPath) setMessages((m) => [...m, { role: 'assistant', text: `Rendered. Saved to ${r.exportPath}` }]);
     } catch (e) {
       setMessages((m) => [...m, { role: 'assistant', text: `Render failed: ${e.message}` }]);
     } finally {
@@ -574,6 +642,7 @@ export default function App() {
                     <option value="balanced">Balanced</option>
                     <option value="pro">Pro</option>
                   </select>
+                  <ModeToggle mode={mode} setMode={setMode} />
                 </div>
                 <button className="ax-btn ax-btn-accent" onClick={startFromHome}>Start Job</button>
               </div>
@@ -668,7 +737,11 @@ export default function App() {
 
         {screen === 'renders' && (
           <div className="ax-page">
-            <div className="ax-page-title">Renders</div>
+            <div className="ax-row">
+              <div className="ax-page-title">Renders</div>
+              <button className="ax-btn" onClick={() => openExports()}>Open YumYum folder</button>
+            </div>
+            <div className="ax-card-meta">Every render is also saved to {exportDir || 'Downloads/YumYum'}</div>
             <div className="ax-grid">
               {allRenders.length === 0 && <div className="ax-card-meta">No rendered videos yet.</div>}
               {allRenders.map((r) => (
@@ -767,8 +840,8 @@ export default function App() {
                 ['glmApiKey', 'glmSet', 'Zhipu GLM (Z.AI)', '...'],
                 ['openrouterApiKey', 'openrouterSet', 'OpenRouter (Any Model)', 'sk-or-...'],
                 ['falApiKey', 'falSet', 'fal.ai (Kling / Wan / Flux)', 'fal key...'],
-                ['sarvamApiKey', 'sarvamSet', 'Sarvam AI API (bulbul:v3)', 'sarvam key...'],
-                ['elevenlabsApiKey', 'elevenlabsSet', 'ElevenLabs (Optional)', 'xi-...'],
+                ['sarvamApiKey', 'sarvamSet', 'Sarvam AI (bulbul v4 expressive voices)', 'sarvam key...'],
+                ['elevenlabsApiKey', 'elevenlabsSet', 'ElevenLabs v3 (emotional VO, optional)', 'xi-...'],
                 ['metaAdLibraryToken', 'metaAdLibrarySet', 'Meta Ad Library API (Competitor Research)', 'EAAG...']
               ].map(([field, flag, label, ph]) => (
                 <div key={field} className="ax-card">
@@ -820,9 +893,11 @@ export default function App() {
                   <option value="balanced">Balanced</option>
                   <option value="pro">Pro</option>
                 </select>
+                <ModeToggle mode={mode} setMode={setMode} />
                 <button className="ax-btn ax-btn-accent" disabled={rendering} onClick={exportMp4}>
                   {rendering ? 'Rendering...' : 'Export MP4'}
                 </button>
+                <button className="ax-btn" title={exportDir} onClick={() => openExports(activeJob.name)}>Open folder</button>
               </div>
             </div>
 
@@ -847,6 +922,12 @@ export default function App() {
                           </span>
                         ) : <span style={{ color: 'var(--dim)' }}>Stopped.</span>)}
                       </div>
+                      {m.role === 'assistant' && m.plan && !m.planDone && m.text && !(isCurrentBusy && idx === messages.length - 1) && (
+                        <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                          <button className="ax-btn ax-btn-accent" onClick={() => approvePlan(m.text)}>Approve &amp; run</button>
+                          <button className="ax-btn" onClick={() => document.querySelector('.ax-chat-composer textarea, .ax-chat-composer input')?.focus()}>Change plan</button>
+                        </div>
+                      )}
                     </div>
                   ))}
                   <div ref={chatEndRef} />
@@ -1100,7 +1181,13 @@ export default function App() {
                   {jobTab === 'renders' && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                       {jobOutputs.length === 0 && <div className="ax-card-meta">No renders yet. Click Export MP4.</div>}
-                      {jobOutputs.map((f) => {
+                      {jobOutputs.length > 0 && (
+                        <div className="ax-row">
+                          <div className="ax-card-meta">Also saved to {exportDir}</div>
+                          <button className="ax-btn" onClick={() => openExports(activeJob.name)}>Open folder</button>
+                        </div>
+                      )}
+                      {jobOutputs.filter((f) => f.endsWith('.mp4') && !f.startsWith('_raw_')).map((f) => {
                         const url = `/projects/${activeJob.id}/output/${f}`;
                         return (
                           <div key={f} className="ax-card">

@@ -9,3 +9,9 @@ tools/*.exe
 *.log
 .DS_Store
 dist/
+src-tauri/target/
+__pycache__/
+engine/.runtime-system-prompt.txt
+engine/.runtime-mcp-config.json
+projects/*/.history/
+.yumyum-request.md

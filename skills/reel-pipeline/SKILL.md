@@ -16,6 +16,6 @@ description: Build high-retention 9:16 vertical reels/shorts using HyperFrames, 
 
 ## Media, Voiceover & QC Integration
 - Call `list_assets` first to see uploaded clips/images/PDFs.
-- For voiceovers, call `generate_vo_versions` (4 smartly chosen Sarvam AI `bulbul:v3` voices) or `generate_vo_sarvam`, plus `generate_music_versions` + `generate_sfx` + `auto_mix_audio`.
-- Use real stock/YouTube B-roll (`download_youtube`), talking-head clips (`generate_talking_head`), or brand images — never generic CSS-only AI-slop slides.
+- For voiceovers, call `generate_vo_expressive` with a beat-per-line emotion-tagged script (only use `generate_vo_versions` when the user asks for voice options), plus `generate_music_versions` + `generate_sfx` + `auto_mix_audio`.
+- Use real stock/YouTube B-roll (`download_youtube`), AI clips (`generate_flow_video`, characters from the story bible), or brand images — never generic CSS-only AI-slop slides.
 - Update `workspace/index.html` for preview first, then run **mandatory `use_skill("video-qc")`** (frame-by-frame inspection via `analyze_video_frames` on `workspace/index.html` + `ffmpeg_probe`) BEFORE presenting the preview to the user. Only call `render_hyperframes` when the user approves.

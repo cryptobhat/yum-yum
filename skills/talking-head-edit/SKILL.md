@@ -6,7 +6,7 @@ description: Produce a polished talking-head video with word-level filler cuts, 
 # Talking-Head Edit Workflow
 
 1. **Check Assets & Original Source**: Call `list_assets` to find the original uploaded talking-head MP4. **CRITICAL**: Always rebuild `workspace/assets/edited.mp4` fresh from the ORIGINAL source file — NEVER re-concat/stitch `edited.mp4` onto itself.
-2. **Generate if Missing**: If no talking-head clip exists, call `generate_talking_head` with a clear visual + lighting + framing prompt for Google Flow.
+2. **Generate if Missing**: If no talking-head clip exists, make sure the presenter is in the story bible (`set_story_bible`), then call `generate_flow_video` with scene, action, camera and the dialogue line (see the `flow-director` skill).
 3. **Transcribe & Probe**: Call `ffmpeg_probe` and `transcribe_audio` (exact word timestamps) before cutting silences/fillers ("ಆ...", "um", "uh") or syncing captions.
 4. **Cut Cleanly with FFmpeg**: Use `ffmpeg_run` for real trim/concat/xfade cuts from the original source file and verify `durationSec` matches the expected cut length.
 5. **Compose in HyperFrames (`workspace/index.html`)**:

@@ -5,10 +5,10 @@
 - For Kannada reels, use bold expressive fonts (Baloo Tamma 2 / Anek Kannada 800 weight) with crisp dark outline, never thin corporate fonts.
 - Fetch real mood/language BGM via yt-dlp; never synthesize robotic sine-wave BGM.
 - Never apply color grading automatically; only grade when asked, using a custom FFmpeg vf matching the user's prompt.
-- Always use Sarvam AI (bulbul:v2) for voiceovers when SARVAM_API_KEY is configured — never robotic Windows System.Speech voices; offer 4 smartly chosen Sarvam voice options matching the video's purpose/brand tone.
+- Always use generate_vo_expressive (Sarvam bulbul v4 style personas) when SARVAM_API_KEY is configured — never robotic Windows System.Speech voices. Pick the voice yourself; only generate 4 voice options when the user asks.
 - Never ship generic CSS-only AI-slop slides; use real stock footage, YouTube B-roll, real photos, and official brand assets/logos.
 - Keep ad/promo copy sharp, human, and spoken-word friendly — zero AI clichés ("elevate", "unleash", "seamless", "in today's fast-paced world").
 - Only invoke competitor-research / research_competitor_ads when the user explicitly asks for competitor/ad research or new campaign strategy — never randomly on edit/VO/caption/render tasks.
 - Open Google Flow/Chrome in the user's personal profile (Default, personal Gmail), never the getlokalapp work profile. User supplies own devotional BGM.
-- Sarvam bulbul VO sounds flat/generic for emotional ads — user wants expressive, modulated VO (emotional arc), not announcer-style. Offer expressive engines firs
+- Sarvam bulbul VO sounds flat/generic for emotional ads — user wants expressive, modulated VO (emotional arc), not announcer-style. Use emotion-tagged beats with pauses (generate_vo_expressive), never one flat read.
 - Devotional Hindi ads: user wants a deep bass, serious, grounded male VO — not dramatic/theatrical, not light/friendly.

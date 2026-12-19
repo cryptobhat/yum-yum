@@ -8,7 +8,7 @@ description: Produce high-converting Hinglish and Indian regional-language produ
 Use this skill when creating product ads or demos for Indian audiences (Hindi, Hinglish, Kannada, Tamil, Telugu, Marathi, etc.) in YumYum.
 
 ## 1. Voiceover & Audio
-- Use `generate_vo_sarvam` or `generate_vo_gnani` for natural Indian accents and regional pronunciation.
+- Use `generate_vo_expressive` (Sarvam bulbul v4 regional style personas, beat-by-beat emotion tags) for natural Indian accents and regional pronunciation; see the `expressive-voiceover` skill.
 - Keep sentences short and conversational (7–11 words per line) so pacing stays energetic.
 - Mix voiceover at `-14 LUFS` with subtle upbeat background music ducked `-16 dB` to `-20 dB` underneath (`auto_mix_audio` / `audio-ducking`).
 
